@@ -32,15 +32,16 @@ import (
 )
 
 type topologyRuntime struct {
-	subManager       *topology.SubscriptionManager
-	pool             *topology.GlobalNodePool
-	probeMgr         *probe.ProbeManager
-	scheduler        *topology.SubscriptionScheduler
-	ephemeralCleaner *topology.EphemeralCleaner
-	router           *routing.Router
-	leaseCleaner     *routing.LeaseCleaner
-	outboundMgr      *outbound.OutboundManager
-	singboxBuilder   *outbound.SingboxBuilder // for Close on shutdown
+	subManager            *topology.SubscriptionManager
+	pool                  *topology.GlobalNodePool
+	probeMgr              *probe.ProbeManager
+	scheduler             *topology.SubscriptionScheduler
+	ephemeralCleaner      *topology.EphemeralCleaner
+	router                *routing.Router
+	leaseCleaner          *routing.LeaseCleaner
+	outboundMgr           *outbound.OutboundManager
+	cachedOutboundBuilder *outbound.CachedBuilder
+	singboxBuilder        *outbound.SingboxBuilder // for Close on shutdown
 }
 
 const downloadUserAgent = "clash.meta"
@@ -287,7 +288,12 @@ func newTopologyRuntime(
 	if err != nil {
 		return nil, fmt.Errorf("singbox builder: %w", err)
 	}
-	outboundMgr := outbound.NewOutboundManager(pool, outbound.NewHybridBuilder(singboxBuilder), relayPlatformResolver)
+	cachedBuilder := outbound.NewCachedBuilder(outbound.NewHybridBuilder(singboxBuilder), outbound.CacheConfig{
+		MaxEntries:       envCfg.OutboundCacheMaxEntries,
+		BuildConcurrency: envCfg.OutboundBuildConcurrency,
+		IdleTimeout:      envCfg.OutboundCacheIdleTimeout,
+	})
+	outboundMgr := outbound.NewOutboundManager(pool, cachedBuilder, relayPlatformResolver)
 
 	probeMgr = probe.NewProbeManager(probe.ProbeConfig{
 		Pool:        pool,
@@ -374,13 +380,14 @@ func newTopologyRuntime(
 	})
 
 	return &topologyRuntime{
-		subManager:       subManager,
-		pool:             pool,
-		probeMgr:         probeMgr,
-		scheduler:        scheduler,
-		ephemeralCleaner: ephemeralCleaner,
-		outboundMgr:      outboundMgr,
-		singboxBuilder:   singboxBuilder,
+		subManager:            subManager,
+		pool:                  pool,
+		probeMgr:              probeMgr,
+		scheduler:             scheduler,
+		ephemeralCleaner:      ephemeralCleaner,
+		outboundMgr:           outboundMgr,
+		cachedOutboundBuilder: cachedBuilder,
+		singboxBuilder:        singboxBuilder,
 	}, nil
 }
 

@@ -6,7 +6,6 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/netip"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,6 +68,7 @@ type ProbeManager struct {
 	cancelProbe    context.CancelFunc
 	workerCount    int
 	taskQueue      *probeTaskQueue
+	taskStateMu    sync.Mutex // Serializes task flag changes with task-state deletion.
 	taskStates     *xsync.Map[probeTaskKey, *probeTaskState]
 
 	maxEgressTestInterval           func() time.Duration
@@ -78,6 +78,7 @@ type ProbeManager struct {
 	latencyAuthorities              func() []string
 	onProbeEvent                    func(kind string)
 	failureReporter                 *probeFailureReporter
+	periodicScheduler               *periodicProbeScheduler
 	probeStartMu                    sync.Mutex
 	nextProbeStart                  time.Time
 	periodicQueueFullEgress         atomic.Uint64
@@ -305,6 +306,7 @@ func NewProbeManager(cfg ProbeConfig) *ProbeManager {
 		latencyAuthorities:              cfg.LatencyAuthorities,
 		onProbeEvent:                    cfg.OnProbeEvent,
 		failureReporter:                 &probeFailureReporter{},
+		periodicScheduler:               newPeriodicProbeScheduler(),
 	}
 }
 
@@ -472,6 +474,7 @@ func (m *ProbeManager) probeEgressSync(ctx context.Context, hash node.Hash) (*Eg
 	if !m.waitForProbeStartContext(ctx) {
 		return nil, context.Canceled
 	}
+	defer m.refreshPeriodicNode(hash)
 
 	// Record synchronous probe attempts for metrics parity with async paths.
 	if m.onProbeEvent != nil {
@@ -526,6 +529,7 @@ func (m *ProbeManager) ProbeLatencySync(hash node.Hash) (*LatencyProbeResult, er
 	if !m.waitForProbeStart() {
 		return nil, fmt.Errorf("probe manager stopped")
 	}
+	defer m.refreshPeriodicNode(hash)
 
 	testURL := m.currentLatencyTestURL()
 	domain := netutil.ExtractDomain(testURL)
@@ -552,171 +556,196 @@ func (m *ProbeManager) ProbeLatencySync(hash node.Hash) (*LatencyProbeResult, er
 	}, nil
 }
 
-type periodicCandidate struct {
-	hash        node.Hash
-	lastAttempt int64
-}
-
-func oldestPeriodicFirst(candidates []periodicCandidate) {
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].lastAttempt < candidates[j].lastAttempt
-	})
-}
-
-// scanEgress iterates all pool nodes and probes those due for egress check.
-func (m *ProbeManager) scanEgress() {
-	now := time.Now()
-	interval := 24 * time.Hour // default MaxEgressTestInterval
-	if m.maxEgressTestInterval != nil {
-		interval = m.maxEgressTestInterval()
+func (m *ProbeManager) currentPeriodicConfig() periodicProbeConfig {
+	config := periodicProbeConfig{
+		egressInterval:    24 * time.Hour,
+		latencyInterval:   time.Hour,
+		authorityInterval: 3 * time.Hour,
 	}
-	lookahead := 15 * time.Second
+	if m.maxEgressTestInterval != nil {
+		config.egressInterval = m.maxEgressTestInterval()
+	}
+	if m.maxLatencyTestInterval != nil {
+		config.latencyInterval = m.maxLatencyTestInterval()
+	}
+	if m.maxAuthorityLatencyTestInterval != nil {
+		config.authorityInterval = m.maxAuthorityLatencyTestInterval()
+	}
+	if m.latencyAuthorities != nil {
+		config.authorities = m.latencyAuthorities()
+	}
+	return config
+}
+
+func (m *ProbeManager) refreshPeriodicNode(hash node.Hash) {
+	if m.pool == nil || m.periodicScheduler == nil {
+		return
+	}
+	entry, ok := m.pool.GetEntry(hash)
+	s := m.periodicScheduler
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasConfig {
+		return
+	}
+	if !ok || entry == nil {
+		s.removeNodeLocked(hash)
+		return
+	}
+	state := s.nodes[hash]
+	if state == nil {
+		return
+	}
+	if state.entry != entry {
+		s.removeNodeLocked(hash)
+		state = s.newNodeLocked(hash, entry)
+	}
+	if entry.IsDisabledBySubscriptions(m.pool.MakeSubLookup()) {
+		s.gateNodeLocked(state)
+		return
+	}
+	force := state.gated
+	state.gated = false
+	s.updateNodeLocked(state, time.Now(), force)
+}
+
+// scanEgress drains due egress entries from the indexed deadline heaps.
+func (m *ProbeManager) scanEgress() {
+	if m.pool == nil {
+		return
+	}
+	now := time.Now()
+	s := m.periodicScheduler
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.prepareLocked(m.pool, now, m.currentPeriodicConfig())
+	s.promoteDueLocked(now)
 	subLookup := m.pool.MakeSubLookup()
-	// Range has a fixed bucket order. Select across the entire due set before
-	// applying the batch cap, or early recovery nodes can starve later nodes.
-	var due [2][]periodicCandidate // healthy revalidation, circuit recovery
-
-	m.pool.Range(func(h node.Hash, entry *node.NodeEntry) bool {
-		// Check stop signal.
-		select {
-		case <-m.stopCh:
-			return false
-		default:
-		}
-
-		if entry.IsDisabledBySubscriptions(subLookup) {
-			return true // disabled node -> skip periodic probe
-		}
-
-		if entry.Outbound.Load() == nil {
-			return true // skip nil outbound
-		}
-
-		// Circuit-open nodes use a sparse recovery probe instead of the normal
-		// egress cadence. This prevents a large failed pool from being probed at
-		// full pressure while still allowing recovery without a restart.
-		lastCheck := entry.LastEgressUpdateAttempt.Load()
-		if entry.IsCircuitOpen() {
-			if lastCheck > 0 {
-				nextRecovery := time.Unix(0, lastCheck).Add(circuitRecoveryInterval).Add(-lookahead)
-				if now.Before(nextRecovery) {
-					return true
-				}
-			}
-			due[1] = append(due[1], periodicCandidate{h, lastCheck})
-			return true
-		}
-
-		// Check if due: lastAttempt + interval - lookahead <= now.
-		if lastCheck > 0 {
-			nextDue := time.Unix(0, lastCheck).Add(interval).Add(-lookahead)
-			if now.Before(nextDue) {
-				return true // not yet due
-			}
-		}
-
-		due[0] = append(due[0], periodicCandidate{h, lastCheck})
-		return true
-	})
-	oldestPeriodicFirst(due[0])
-	oldestPeriodicFirst(due[1])
-	// Alternate accepted tasks, including across scans when the batch is one.
-	// An empty or duplicate-only group lends its unused capacity to the other.
 	queued := 0
-	for queued < m.periodicBatchLimit() && len(due[0])+len(due[1]) > 0 {
+	for queued < m.periodicBatchLimit() {
 		select {
 		case <-m.stopCh:
 			return
 		default:
+		}
+		if len(s.egressReady[0].items)+len(s.egressReady[1].items) == 0 {
+			return
 		}
 		group := 0
 		if m.egressRecoveryNext {
 			group = 1
 		}
-		if len(due[group]) == 0 {
+		if len(s.egressReady[group].items) == 0 {
 			group = 1 - group
 		}
-		candidate := due[group][0]
-		due[group] = due[group][1:]
-		switch m.enqueuePeriodicProbe(candidate.hash, probeTaskKindEgress, probePriorityNormal) {
+		item := s.egressReady[group].pop()
+		if item == nil {
+			continue
+		}
+		state := s.nodes[item.hash]
+		if state == nil || state.egress != item {
+			continue
+		}
+		entry, ok := m.pool.GetEntry(item.hash)
+		if !ok || entry == nil {
+			s.removeNodeLocked(item.hash)
+			continue
+		}
+		if state.entry != entry {
+			s.removeNodeLocked(item.hash)
+			state = s.newNodeLocked(item.hash, entry)
+			s.updateNodeLocked(state, now, true)
+			s.promoteDueLocked(now)
+			continue
+		}
+		s.updateNodeLocked(state, now, false)
+		if item.queue != nil {
+			s.promoteDueLocked(now)
+			continue
+		}
+		if !state.outbound {
+			continue
+		}
+		if entry.IsDisabledBySubscriptions(subLookup) {
+			s.gateNodeLocked(state)
+			continue
+		}
+		switch m.enqueuePeriodicProbe(item.hash, probeTaskKindEgress, probePriorityNormal) {
 		case probeEnqueueAccepted:
 			queued++
 			m.egressRecoveryNext = group == 0
 		case probeEnqueueQueueFull:
 			m.periodicQueueFullEgress.Add(1)
+			s.moveLocked(state.egress, s.egressScheduled[group], now, state.lastEgress)
 			return
 		case probeEnqueueDuplicate:
 			m.periodicDuplicateEgress.Add(1)
+			s.retryEgressLocked(state, now)
 		}
 	}
 }
 
-// scanLatency iterates all pool nodes and probes those due for latency check.
+// scanLatency drains due latency entries from the indexed deadline heap.
 func (m *ProbeManager) scanLatency() {
+	if m.pool == nil {
+		return
+	}
 	now := time.Now()
-	maxLatencyInterval := 1 * time.Hour // default
-	if m.maxLatencyTestInterval != nil {
-		maxLatencyInterval = m.maxLatencyTestInterval()
-	}
-	maxAuthorityInterval := 3 * time.Hour // default
-	if m.maxAuthorityLatencyTestInterval != nil {
-		maxAuthorityInterval = m.maxAuthorityLatencyTestInterval()
-	}
-	lookahead := 15 * time.Second
+	s := m.periodicScheduler
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.prepareLocked(m.pool, now, m.currentPeriodicConfig())
+	s.promoteDueLocked(now)
 	subLookup := m.pool.MakeSubLookup()
-	var authorities []string
-	if m.latencyAuthorities != nil {
-		authorities = m.latencyAuthorities()
-	}
-	var due []periodicCandidate
-
-	m.pool.Range(func(h node.Hash, entry *node.NodeEntry) bool {
-		select {
-		case <-m.stopCh:
-			return false
-		default:
-		}
-
-		if entry.IsDisabledBySubscriptions(subLookup) {
-			return true // disabled node -> skip periodic probe
-		}
-
-		if entry.Outbound.Load() == nil {
-			return true // skip nil outbound
-		}
-
-		// Latency target failures are target-scoped signals and must not keep
-		// hammering nodes that are already circuit-open.
-		if entry.IsCircuitOpen() {
-			return true
-		}
-
-		if !m.isLatencyProbeDue(entry, now, maxLatencyInterval, maxAuthorityInterval, authorities, lookahead) {
-			return true
-		}
-
-		due = append(due, periodicCandidate{h, entry.LastLatencyProbeAttempt.Load()})
-		return true
-	})
-	oldestPeriodicFirst(due)
 	queued := 0
-	for _, candidate := range due {
-		if queued >= m.periodicBatchLimit() {
-			return
-		}
+	for queued < m.periodicBatchLimit() && len(s.latencyReady.items) > 0 {
 		select {
 		case <-m.stopCh:
 			return
 		default:
 		}
-		switch m.enqueuePeriodicProbe(candidate.hash, probeTaskKindLatency, probePriorityNormal) {
+		item := s.latencyReady.pop()
+		if item == nil {
+			return
+		}
+		state := s.nodes[item.hash]
+		if state == nil || state.latency != item {
+			continue
+		}
+		entry, ok := m.pool.GetEntry(item.hash)
+		if !ok || entry == nil {
+			s.removeNodeLocked(item.hash)
+			continue
+		}
+		if state.entry != entry {
+			s.removeNodeLocked(item.hash)
+			state = s.newNodeLocked(item.hash, entry)
+			s.updateNodeLocked(state, now, true)
+			s.promoteDueLocked(now)
+			continue
+		}
+		s.updateNodeLocked(state, now, false)
+		if item.queue != nil {
+			s.promoteDueLocked(now)
+			continue
+		}
+		if !state.outbound || state.circuitOpen {
+			continue
+		}
+		if entry.IsDisabledBySubscriptions(subLookup) {
+			s.gateNodeLocked(state)
+			continue
+		}
+		switch m.enqueuePeriodicProbe(item.hash, probeTaskKindLatency, probePriorityNormal) {
 		case probeEnqueueAccepted:
 			queued++
 		case probeEnqueueQueueFull:
 			m.periodicQueueFullLatency.Add(1)
+			s.moveLocked(state.latency, s.latencyScheduled, now, state.lastLatency)
 			return
 		case probeEnqueueDuplicate:
 			m.periodicDuplicateLatency.Add(1)
+			s.retryLatencyLocked(state, now)
 		}
 	}
 }
@@ -751,6 +780,7 @@ func (m *ProbeManager) runProbeWorker() {
 
 		m.executeTask(task)
 		m.finishTask(task.key, state)
+		m.refreshPeriodicNode(task.key.hash)
 	}
 }
 
@@ -823,6 +853,9 @@ func (m *ProbeManager) enqueueProbeWithFollowUp(
 	priority probePriority,
 	followUpOnDuplicate bool,
 ) probeEnqueueOutcome {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+
 	key := probeTaskKey{hash: hash, kind: kind}
 	state, _ := m.taskStates.LoadOrCompute(key, func() (*probeTaskState, bool) {
 		return &probeTaskState{}, false
@@ -896,12 +929,15 @@ func (m *ProbeManager) enqueueProbeWithFollowUp(
 		}
 
 		m.clearDroppedState(state)
-		m.tryDeleteTaskState(key, state)
+		m.tryDeleteTaskStateLocked(key, state)
 		return probeEnqueueQueueFull
 	}
 }
 
 func (m *ProbeManager) markTaskRunning(key probeTaskKey) (*probeTaskState, bool) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+
 	state, ok := m.taskStates.Load(key)
 	if !ok {
 		return nil, false
@@ -910,7 +946,7 @@ func (m *ProbeManager) markTaskRunning(key probeTaskKey) (*probeTaskState, bool)
 	for {
 		flags := state.flags.Load()
 		if flags&taskFlagQueued == 0 {
-			m.tryDeleteTaskState(key, state)
+			m.tryDeleteTaskStateLocked(key, state)
 			return nil, false
 		}
 		next := (flags | taskFlagRunning) &^ (taskFlagQueued | taskFlagQueuedHigh)
@@ -921,6 +957,9 @@ func (m *ProbeManager) markTaskRunning(key probeTaskKey) (*probeTaskState, bool)
 }
 
 func (m *ProbeManager) finishTask(key probeTaskKey, state *probeTaskState) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+
 	requeue := false
 	requeuePriority := probePriorityNormal
 
@@ -956,7 +995,7 @@ func (m *ProbeManager) finishTask(key probeTaskKey, state *probeTaskState) {
 		}
 	}
 
-	m.tryDeleteTaskState(key, state)
+	m.tryDeleteTaskStateLocked(key, state)
 }
 
 func (m *ProbeManager) clearDroppedState(state *probeTaskState) {
@@ -969,7 +1008,7 @@ func (m *ProbeManager) clearDroppedState(state *probeTaskState) {
 	}
 }
 
-func (m *ProbeManager) tryDeleteTaskState(key probeTaskKey, state *probeTaskState) {
+func (m *ProbeManager) tryDeleteTaskStateLocked(key probeTaskKey, state *probeTaskState) {
 	m.taskStates.Compute(key, func(current *probeTaskState, loaded bool) (*probeTaskState, xsync.ComputeOp) {
 		if !loaded || current != state {
 			return current, xsync.CancelOp

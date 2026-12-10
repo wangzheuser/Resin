@@ -54,7 +54,8 @@ type Manager struct {
 	leasesRing      *RealtimeRing
 	repo            *MetricsRepo
 
-	runtimeStats RuntimeStatsProvider
+	runtimeStats  RuntimeStatsProvider
+	snapshotStats RuntimeStatsProvider
 
 	throughputInterval  time.Duration
 	connectionsInterval time.Duration
@@ -139,6 +140,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		leasesRing:          NewRealtimeRing(cfg.LeasesRealtimeCapacity),
 		repo:                cfg.Repo,
 		runtimeStats:        cfg.RuntimeStats,
+		snapshotStats:       newSnapshotCachedRuntimeStats(cfg.RuntimeStats),
 		throughputInterval:  time.Duration(throughputSec) * time.Second,
 		connectionsInterval: time.Duration(connectionsSec) * time.Second,
 		leasesInterval:      time.Duration(leasesSec) * time.Second,
@@ -257,8 +259,8 @@ func (m *Manager) ConnectionsIntervalSeconds() int { return int(m.connectionsInt
 // LeasesIntervalSeconds returns the configured leases realtime interval in seconds.
 func (m *Manager) LeasesIntervalSeconds() int { return int(m.leasesInterval.Seconds()) }
 
-// RuntimeStats returns the runtime stats provider.
-func (m *Manager) RuntimeStats() RuntimeStatsProvider { return m.runtimeStats }
+// RuntimeStats returns the snapshot-cached runtime stats provider used by API handlers.
+func (m *Manager) RuntimeStats() RuntimeStatsProvider { return m.snapshotStats }
 
 // SnapshotCurrentTrafficBucket returns unflushed global traffic in current bucket.
 func (m *Manager) SnapshotCurrentTrafficBucket() (bucketStartUnix, ingressBytes, egressBytes int64) {

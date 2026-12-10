@@ -1,0 +1,180 @@
+package probe
+
+import (
+	"fmt"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/topology"
+)
+
+func TestPeriodicSchedulerReconcilesNodeLifecycle(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 8,
+		MaxConsecutiveFailures: func() int { return 2 },
+	})
+	raw := []byte("{\"type\":\"scheduler-refresh\"}")
+	hash := node.HashFromRawOptions(raw)
+	pool.AddNodeFromSub(hash, raw, "sub1")
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("initial entry missing")
+	}
+	mgr := NewProbeManager(ProbeConfig{Pool: pool, Concurrency: 1})
+	defer mgr.Stop()
+
+	mgr.scanEgress()
+	if got := mgr.taskQueue.normal.len(); got != 0 {
+		t.Fatalf("nil outbound queued %d probes", got)
+	}
+
+	storeOutbound(entry)
+	forcePeriodicReconcile(mgr)
+	mgr.scanEgress()
+	if got := takePeriodicTask(t, mgr).key.hash; got != hash {
+		t.Fatalf("refreshed node = %s, want %s", got.Hex(), hash.Hex())
+	}
+
+	pool.RemoveNodeFromSub(hash, "sub1")
+	if _, ok := pool.GetEntry(hash); ok {
+		t.Fatal("removed node is still in the pool")
+	}
+	forcePeriodicReconcile(mgr)
+	mgr.scanEgress()
+	if len(mgr.periodicScheduler.nodes) != 0 {
+		t.Fatalf("stale scheduler entries = %d, want 0", len(mgr.periodicScheduler.nodes))
+	}
+
+	addedRaw := []byte("{\"type\":\"scheduler-added\"}")
+	addedHash := node.HashFromRawOptions(addedRaw)
+	pool.AddNodeFromSub(addedHash, addedRaw, "sub1")
+	addedEntry, ok := pool.GetEntry(addedHash)
+	if !ok {
+		t.Fatal("added entry missing")
+	}
+	storeOutbound(addedEntry)
+	forcePeriodicReconcile(mgr)
+	mgr.scanEgress()
+	if got := takePeriodicTask(t, mgr).key.hash; got != addedHash {
+		t.Fatalf("added node = %s, want %s", got.Hex(), addedHash.Hex())
+	}
+}
+
+func TestPeriodicSchedulerRebasesRuntimeInterval(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 8,
+		MaxConsecutiveFailures: func() int { return 2 },
+	})
+	raw := []byte("{\"type\":\"scheduler-interval\"}")
+	hash := node.HashFromRawOptions(raw)
+	pool.AddNodeFromSub(hash, raw, "sub1")
+	entry, _ := pool.GetEntry(hash)
+	storeOutbound(entry)
+	entry.CircuitOpenSince.Store(0)
+	entry.LastEgressUpdateAttempt.Store(time.Now().Add(-10 * time.Minute).UnixNano())
+
+	interval := 24 * time.Hour
+	mgr := NewProbeManager(ProbeConfig{
+		Pool:                  pool,
+		Concurrency:           1,
+		MaxEgressTestInterval: func() time.Duration { return interval },
+	})
+	defer mgr.Stop()
+
+	mgr.scanEgress()
+	if got := mgr.taskQueue.normal.len(); got != 0 {
+		t.Fatalf("long interval queued %d probes", got)
+	}
+
+	interval = 5 * time.Minute
+	mgr.scanEgress()
+	if got := takePeriodicTask(t, mgr).key.hash; got != hash {
+		t.Fatalf("shortened interval scheduled %s, want %s", got.Hex(), hash.Hex())
+	}
+}
+
+func forcePeriodicReconcile(mgr *ProbeManager) {
+	mgr.periodicScheduler.mu.Lock()
+	mgr.periodicScheduler.lastReconcile = time.Now().Add(-2 * periodicReconcilePeriod)
+	mgr.periodicScheduler.mu.Unlock()
+}
+
+func BenchmarkPeriodicEgressScan10k(b *testing.B) {
+	b.Run("legacy_full_range", func(b *testing.B) {
+		b.StopTimer()
+		pool := benchmarkProbePool(b, 10_000)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			legacyPeriodicEgressScan(pool, time.Now())
+		}
+	})
+
+	b.Run("indexed_heap_no_due", func(b *testing.B) {
+		b.StopTimer()
+		pool := benchmarkProbePool(b, 10_000)
+		mgr := NewProbeManager(ProbeConfig{Pool: pool, Concurrency: 16})
+		mgr.scanEgress()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			mgr.scanEgress()
+		}
+		b.StopTimer()
+		mgr.Stop()
+	})
+}
+
+func benchmarkProbePool(b *testing.B, count int) *topology.GlobalNodePool {
+	b.Helper()
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 1,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	now := time.Now().UnixNano()
+	for i := 0; i < count; i++ {
+		raw := []byte(fmt.Sprintf("{\"type\":\"probe-bench-%d\"}", i))
+		hash := node.HashFromRawOptions(raw)
+		pool.AddNodeFromSub(hash, raw, "sub1")
+		entry, _ := pool.GetEntry(hash)
+		storeOutbound(entry)
+		entry.CircuitOpenSince.Store(0)
+		entry.LastEgressUpdateAttempt.Store(now)
+		entry.LastLatencyProbeAttempt.Store(now)
+	}
+	return pool
+}
+
+type legacyProbeCandidate struct {
+	hash        node.Hash
+	lastAttempt int64
+}
+
+func legacyPeriodicEgressScan(pool *topology.GlobalNodePool, now time.Time) {
+	const interval = 24 * time.Hour
+	subLookup := pool.MakeSubLookup()
+	var due [2][]legacyProbeCandidate
+	pool.Range(func(hash node.Hash, entry *node.NodeEntry) bool {
+		if entry.IsDisabledBySubscriptions(subLookup) || entry.Outbound.Load() == nil {
+			return true
+		}
+		last := entry.LastEgressUpdateAttempt.Load()
+		if entry.IsCircuitOpen() {
+			if last > 0 && now.Before(time.Unix(0, last).Add(circuitRecoveryInterval).Add(-periodicLookahead)) {
+				return true
+			}
+			due[1] = append(due[1], legacyProbeCandidate{hash, last})
+			return true
+		}
+		if last > 0 && now.Before(time.Unix(0, last).Add(interval).Add(-periodicLookahead)) {
+			return true
+		}
+		due[0] = append(due[0], legacyProbeCandidate{hash, last})
+		return true
+	})
+	for i := range due {
+		sort.Slice(due[i], func(a, b int) bool { return due[i][a].lastAttempt < due[i][b].lastAttempt })
+	}
+}
