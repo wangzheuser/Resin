@@ -113,7 +113,10 @@ func BuildFromModel(mp model.Platform) (*Platform, error) {
 		)
 	}
 
-	return NewConfiguredPlatform(
+	if err := ValidateEgressFilter(mp.EgressFilter); err != nil {
+		return nil, err
+	}
+	plat := NewConfiguredPlatform(
 		mp.ID,
 		mp.Name,
 		regexFilters,
@@ -124,5 +127,7 @@ func BuildFromModel(mp model.Platform) (*Platform, error) {
 		fixedHeader,
 		mp.AllocationPolicy,
 		mp.PassiveCircuitBreakerDisabled,
-	), nil
+	)
+	plat.EgressFilter = mp.EgressFilter
+	return plat, nil
 }

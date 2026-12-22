@@ -59,6 +59,11 @@ var (
 		ResinError: "NO_AVAILABLE_NODES",
 		Message:    "No available nodes for routing",
 	}
+	ErrEgressBypassConflict = &ProxyError{
+		HTTPCode:   http.StatusForbidden,
+		ResinError: "EGRESS_BYPASS_CONFLICT",
+		Message:    "classified egress conflicts with a direct bypass rule",
+	}
 	ErrUpstreamConnectFailed = &ProxyError{
 		HTTPCode:   http.StatusBadGateway,
 		ResinError: "UPSTREAM_CONNECT_FAILED",

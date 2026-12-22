@@ -14,6 +14,25 @@ export type NodeSummary = {
   circuit_open_since?: string;
   failure_count: number;
   egress_ip?: string;
+  egress_intel?: {
+    public?: {
+      network?: string;
+      asn?: number;
+      network_build?: number;
+      candidate_until?: number;
+      lists_until?: number;
+      hits?: string[];
+    };
+    network_type?: string;
+    risk_score?: number;
+    recent_abuse?: boolean;
+    proxy?: boolean;
+    vpn?: boolean;
+    tor?: boolean;
+    checked_at: number;
+    expires_at: number;
+  };
+  egress_verification?: "pending" | "stable" | "unverified" | "expired";
   reference_latency_ms?: number;
   region?: string;
   last_egress_update?: string;

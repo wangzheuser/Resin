@@ -33,6 +33,14 @@ export const platformFormSchema = z.object({
   sticky_ttl: z.string().optional(),
   regex_filters_text: z.string().optional(),
   region_filters_text: z.string().optional(),
+  residential_only: z.boolean().optional(),
+  residential_candidate: z.boolean().optional(),
+  public_lists_clear: z.boolean().optional(),
+  max_risk_score: z.string().optional().refine((value) => {
+    if (!value?.trim()) return true;
+    const score = Number(value);
+    return Number.isFinite(score) && score > 0 && score <= 100;
+  }, "最高风险分须大于 0 且不超过 100"),
   reverse_proxy_miss_action: z.enum(missActions),
   reverse_proxy_empty_account_behavior: z.enum(emptyAccountBehaviors),
   reverse_proxy_fixed_account_header: z.string().optional(),
@@ -58,6 +66,8 @@ export const defaultPlatformFormValues: PlatformFormValues = {
   sticky_ttl: "",
   regex_filters_text: "",
   region_filters_text: "",
+  residential_only: false,
+  max_risk_score: "",
   reverse_proxy_miss_action: "TREAT_AS_EMPTY",
   reverse_proxy_empty_account_behavior: "RANDOM",
   reverse_proxy_fixed_account_header: "Authorization",
@@ -74,6 +84,10 @@ export function platformToFormValues(platform: Platform): PlatformFormValues {
     sticky_ttl: platform.sticky_ttl,
     regex_filters_text: regexFilters.join("\n"),
     region_filters_text: regionFilters.join("\n"),
+    residential_only: platform.egress_filter?.residential_only ?? false,
+    residential_candidate: platform.egress_filter?.residential_candidate ?? false,
+    public_lists_clear: platform.egress_filter?.public_lists_clear ?? false,
+    max_risk_score: platform.egress_filter?.max_risk_score?.toString() ?? "",
     reverse_proxy_miss_action: platform.reverse_proxy_miss_action,
     reverse_proxy_empty_account_behavior: platform.reverse_proxy_empty_account_behavior,
     reverse_proxy_fixed_account_header: platform.reverse_proxy_fixed_account_header,
@@ -87,6 +101,12 @@ function toPlatformPayloadBase(values: PlatformFormValues) {
     name: values.name.trim(),
     regex_filters: parseLinesToList(values.regex_filters_text),
     region_filters: parseLinesToList(values.region_filters_text, (value) => value.toLowerCase()),
+    egress_filter: {
+      residential_only: values.residential_only ?? false,
+      residential_candidate: values.residential_candidate ?? false,
+      public_lists_clear: values.public_lists_clear ?? false,
+      max_risk_score: values.max_risk_score?.trim() ? Number(values.max_risk_score) : null,
+    },
     reverse_proxy_miss_action: values.reverse_proxy_miss_action,
     reverse_proxy_empty_account_behavior: values.reverse_proxy_empty_account_behavior,
     reverse_proxy_fixed_account_header: parseHeaderLines(values.reverse_proxy_fixed_account_header).join("\n"),

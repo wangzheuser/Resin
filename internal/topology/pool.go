@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
@@ -29,12 +30,14 @@ type GlobalNodePool struct {
 	platMu         sync.RWMutex
 	platformByID   map[string]*platform.Platform // id -> platform
 	platformByName map[string]*platform.Platform // name -> platform
+	building       map[*platform.Platform]struct{}
 
 	// Subscription lookup — injected by SubscriptionManager.
 	subLookup func(subID string) *subscription.Subscription
 
 	// GeoIP lookup — injected at construction.
-	geoLookup platform.GeoLookupFunc
+	geoLookup   platform.GeoLookupFunc
+	egressIntel func(netip.Addr) (model.EgressIntel, bool)
 
 	// Persistence callbacks (optional, nil in tests without persistence).
 	onNodeAdded      func(hash node.Hash)                        // called after a new node is created
@@ -178,6 +181,29 @@ func (p *GlobalNodePool) LoadNodeFromBootstrap(entry *node.NodeEntry) {
 	p.nodes.Store(entry.Hash, entry)
 }
 
+// Keep dirty notifications flowing to a new view between its pool scan and
+// publication. NotifyDirty serializes with FullRebuild via the view lock.
+func (p *GlobalNodePool) trackBuild(plat *platform.Platform) func() {
+	p.platMu.Lock()
+	if p.building == nil {
+		p.building = make(map[*platform.Platform]struct{})
+	}
+	p.building[plat] = struct{}{}
+	p.platMu.Unlock()
+	return func() {
+		p.platMu.Lock()
+		delete(p.building, plat)
+		p.platMu.Unlock()
+	}
+}
+
+func (p *GlobalNodePool) BuildAndRegisterPlatform(plat *platform.Platform) {
+	done := p.trackBuild(plat)
+	defer done()
+	p.RebuildPlatform(plat)
+	p.RegisterPlatform(plat)
+}
+
 // RegisterPlatform adds a platform to receive dirty notifications.
 func (p *GlobalNodePool) RegisterPlatform(plat *platform.Platform) {
 	p.platMu.Lock()
@@ -220,6 +246,8 @@ func (p *GlobalNodePool) ReplacePlatform(next *platform.Platform) error {
 
 	// Build the new platform's view before publish so readers never observe
 	// an empty, not-yet-built view due only to replacement.
+	done := p.trackBuild(next)
+	defer done()
 	p.RebuildPlatform(next)
 
 	p.platMu.Lock()
@@ -268,20 +296,42 @@ func (p *GlobalNodePool) GetPlatformByName(name string) (*platform.Platform, boo
 
 // RangePlatforms iterates all registered platforms.
 func (p *GlobalNodePool) RangePlatforms(fn func(*platform.Platform) bool) {
-	for _, plat := range p.platformSnapshot() {
+	for _, plat := range p.platformSnapshot(false) {
 		if !fn(plat) {
 			return
 		}
 	}
 }
 
-func (p *GlobalNodePool) platformSnapshot() []*platform.Platform {
+func (p *GlobalNodePool) SetEgressIntelLookup(lookup func(netip.Addr) (model.EgressIntel, bool)) {
+	p.egressIntel = lookup
+}
+
+func (p *GlobalNodePool) EgressIntel(ip netip.Addr) (model.EgressIntel, bool) {
+	if p.egressIntel == nil {
+		return model.EgressIntel{}, false
+	}
+	return p.egressIntel(ip)
+}
+
+func (p *GlobalNodePool) MatchesPlatformLabels(plat *platform.Platform, entry *node.NodeEntry, lookup node.SubLookupFunc) bool {
+	return plat.MatchesLabels(entry, lookup, p.geoLookup)
+}
+
+func (p *GlobalNodePool) platformSnapshot(includeBuilding bool) []*platform.Platform {
 	p.platMu.RLock()
 	defer p.platMu.RUnlock()
 
 	platforms := make([]*platform.Platform, 0, len(p.platformByID))
 	for _, plat := range p.platformByID {
 		platforms = append(platforms, plat)
+	}
+	if includeBuilding {
+		for plat := range p.building {
+			if p.platformByID[plat.ID] != plat {
+				platforms = append(platforms, plat)
+			}
+		}
 	}
 	return platforms
 }
@@ -416,7 +466,7 @@ func (p *GlobalNodePool) MakeHealthyAndEnabledEvaluator() func(entry *node.NodeE
 
 // notifyAllPlatformsDirty tells every registered platform to re-evaluate a node.
 func (p *GlobalNodePool) notifyAllPlatformsDirty(hash node.Hash) {
-	platforms := p.platformSnapshot()
+	platforms := p.platformSnapshot(true)
 	if len(platforms) == 0 {
 		return
 	}
@@ -450,7 +500,7 @@ func (p *GlobalNodePool) notifyAllPlatformsDirty(hash node.Hash) {
 
 // RebuildAllPlatforms triggers a full rebuild on all registered platforms.
 func (p *GlobalNodePool) RebuildAllPlatforms() {
-	platforms := p.platformSnapshot()
+	platforms := p.platformSnapshot(false)
 	if len(platforms) == 0 {
 		return
 	}
@@ -669,10 +719,11 @@ func (p *GlobalNodePool) UpdateNodeEgressIP(hash node.Hash, ip *netip.Addr, loc 
 	ipChanged := false
 
 	if ip != nil {
+		canonicalIP := ip.Unmap()
 		// Record successful egress-IP sample timestamp.
 		entry.LastEgressUpdate.Store(nowNs)
-		if oldIP != *ip {
-			entry.SetEgressIP(*ip)
+		if oldIP != canonicalIP {
+			entry.SetEgressIP(canonicalIP)
 			ipChanged = true
 		}
 	}

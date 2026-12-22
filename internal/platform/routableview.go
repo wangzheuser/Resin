@@ -24,6 +24,7 @@ type ReadOnlyView interface {
 // RoutableView is a 64-shard concurrent set supporting O(1) random pick,
 // O(1) add, O(1) remove, and O(1) contains.
 type RoutableView struct {
+	egress *EgressIndex
 	shards [numShards]shard
 	size   atomic.Int64 // total count across all shards
 }

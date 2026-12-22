@@ -410,6 +410,12 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var nodeHashRaw = route.NodeHash
 	domain := netutil.ExtractDomain(parsed.Host)
 	if p.bypass != nil && p.bypass.ShouldBypass(parsed.Host) {
+		if p.router.RequiresClassifiedEgress(parsed.PlatformName) {
+			lifecycle.setProxyError(ErrEgressBypassConflict)
+			lifecycle.setHTTPStatus(ErrEgressBypassConflict.HTTPCode)
+			writeProxyError(w, ErrEgressBypassConflict)
+			return
+		}
 		transport = p.directHTTPTransport()
 	} else {
 		routed, routeErr := resolveRoutedOutbound(p.router, p.pool, parsed.PlatformName, account, parsed.Host)
@@ -419,6 +425,7 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeProxyError(w, routeErr)
 			return
 		}
+		defer routed.Use.Release()
 		route = routed.Route
 		hasRoute = true
 		nodeHashRaw = route.NodeHash

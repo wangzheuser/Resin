@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,18 +24,22 @@ import (
 
 // PlatformResponse is the API response model for a platform.
 type PlatformResponse struct {
-	ID                               string   `json:"id"`
-	Name                             string   `json:"name"`
-	StickyTTL                        string   `json:"sticky_ttl"`
-	RegexFilters                     []string `json:"regex_filters"`
-	RegionFilters                    []string `json:"region_filters"`
-	RoutableNodeCount                int      `json:"routable_node_count"`
-	ReverseProxyMissAction           string   `json:"reverse_proxy_miss_action"`
-	ReverseProxyEmptyAccountBehavior string   `json:"reverse_proxy_empty_account_behavior"`
-	ReverseProxyFixedAccountHeader   string   `json:"reverse_proxy_fixed_account_header"`
-	AllocationPolicy                 string   `json:"allocation_policy"`
-	PassiveCircuitBreakerDisabled    bool     `json:"passive_circuit_breaker_disabled"`
-	UpdatedAt                        string   `json:"updated_at"`
+	ID                               string             `json:"id"`
+	Name                             string             `json:"name"`
+	StickyTTL                        string             `json:"sticky_ttl"`
+	RegexFilters                     []string           `json:"regex_filters"`
+	RegionFilters                    []string           `json:"region_filters"`
+	EgressFilter                     model.EgressFilter `json:"egress_filter"`
+	RoutableEgressCount              int                `json:"routable_egress_count"`
+	PendingEgressCount               int                `json:"pending_egress_count"`
+	EgressExclusionCounts            map[string]int     `json:"egress_exclusion_counts,omitempty"`
+	RoutableNodeCount                int                `json:"routable_node_count"`
+	ReverseProxyMissAction           string             `json:"reverse_proxy_miss_action"`
+	ReverseProxyEmptyAccountBehavior string             `json:"reverse_proxy_empty_account_behavior"`
+	ReverseProxyFixedAccountHeader   string             `json:"reverse_proxy_fixed_account_header"`
+	AllocationPolicy                 string             `json:"allocation_policy"`
+	PassiveCircuitBreakerDisabled    bool               `json:"passive_circuit_breaker_disabled"`
+	UpdatedAt                        string             `json:"updated_at"`
 }
 
 func platformToResponse(p model.Platform) PlatformResponse {
@@ -46,6 +51,7 @@ func platformToResponse(p model.Platform) PlatformResponse {
 		StickyTTL:                        time.Duration(p.StickyTTLNs).String(),
 		RegexFilters:                     append([]string(nil), p.RegexFilters...),
 		RegionFilters:                    append([]string(nil), p.RegionFilters...),
+		EgressFilter:                     p.EgressFilter,
 		RoutableNodeCount:                0,
 		ReverseProxyMissAction:           p.ReverseProxyMissAction,
 		ReverseProxyEmptyAccountBehavior: behavior,
@@ -65,6 +71,63 @@ func (s *ControlPlaneService) withRoutableNodeCount(resp PlatformResponse) Platf
 		return resp
 	}
 	resp.RoutableNodeCount = plat.View().Size()
+	if plat.EgressFilter.Active() {
+		resp.RoutableNodeCount = 0
+		egresses := make(map[string]struct{})
+		plat.View().Range(func(hash node.Hash) bool {
+			if entry, ok := s.Pool.GetEntry(hash); ok {
+				ip := entry.GetEgressIP()
+				if plat.AllowsEgress(entry, ip) {
+					resp.RoutableNodeCount++
+					egresses[ip.String()] = struct{}{}
+				}
+			}
+			return true
+		})
+		resp.RoutableEgressCount = len(egresses)
+		lookup := s.Pool.MakeSubLookup()
+		exclusions := make(map[string]map[string]struct{})
+		now := time.Now().Unix()
+		s.Pool.Range(func(_ node.Hash, entry *node.NodeEntry) bool {
+			if !entry.IsHealthy() || !s.Pool.MatchesPlatformLabels(plat, entry, lookup) {
+				return true
+			}
+			ip := entry.GetEgressIP()
+			if !ip.IsValid() {
+				return true
+			}
+			intel, ok := s.Pool.EgressIntel(ip)
+			reason := ""
+			switch {
+			case !ok:
+				reason = "pending"
+			case !plat.EgressFilter.UsesPublicData() && intel.ExpiresAt > 0 && intel.ExpiresAt <= now:
+				reason = "expired"
+			case !intel.HasEvidence(plat.EgressFilter):
+				reason = "missing_data"
+			case !intel.Matches(plat.EgressFilter):
+				reason = "policy"
+			case !plat.AllowsEgress(entry, ip):
+				reason = "verification"
+			}
+			if reason != "" {
+				if exclusions[reason] == nil {
+					exclusions[reason] = make(map[string]struct{})
+				}
+				exclusions[reason][ip.String()] = struct{}{}
+			}
+			return true
+		})
+		resp.EgressExclusionCounts = make(map[string]int)
+		for reason, ips := range exclusions {
+			for ip := range ips {
+				if _, routable := egresses[ip]; !routable {
+					resp.EgressExclusionCounts[reason]++
+				}
+			}
+		}
+		resp.PendingEgressCount = resp.EgressExclusionCounts["pending"] + resp.EgressExclusionCounts["expired"] + resp.EgressExclusionCounts["missing_data"]
+	}
 	return resp
 }
 
@@ -73,6 +136,7 @@ type platformConfig struct {
 	StickyTTLNs                      int64
 	RegexFilters                     []string
 	RegionFilters                    []string
+	EgressFilter                     model.EgressFilter
 	ReverseProxyMissAction           string
 	ReverseProxyEmptyAccountBehavior string
 	ReverseProxyFixedAccountHeader   string
@@ -118,6 +182,7 @@ func platformConfigFromModel(mp model.Platform) platformConfig {
 		StickyTTLNs:                      mp.StickyTTLNs,
 		RegexFilters:                     append([]string(nil), mp.RegexFilters...),
 		RegionFilters:                    append([]string(nil), mp.RegionFilters...),
+		EgressFilter:                     mp.EgressFilter,
 		ReverseProxyMissAction:           mp.ReverseProxyMissAction,
 		ReverseProxyEmptyAccountBehavior: normalizePlatformEmptyAccountBehavior(mp.ReverseProxyEmptyAccountBehavior),
 		ReverseProxyFixedAccountHeader:   normalizeHeaderFieldName(mp.ReverseProxyFixedAccountHeader),
@@ -133,6 +198,7 @@ func (cfg platformConfig) toModel(id string, updatedAtNs int64) model.Platform {
 		StickyTTLNs:                      cfg.StickyTTLNs,
 		RegexFilters:                     append([]string(nil), cfg.RegexFilters...),
 		RegionFilters:                    append([]string(nil), cfg.RegionFilters...),
+		EgressFilter:                     cfg.EgressFilter,
 		ReverseProxyMissAction:           cfg.ReverseProxyMissAction,
 		ReverseProxyEmptyAccountBehavior: cfg.ReverseProxyEmptyAccountBehavior,
 		ReverseProxyFixedAccountHeader:   cfg.ReverseProxyFixedAccountHeader,
@@ -147,7 +213,7 @@ func (cfg platformConfig) toRuntime(id string) (*platform.Platform, error) {
 	if err != nil {
 		return nil, err
 	}
-	return platform.NewConfiguredPlatform(
+	plat := platform.NewConfiguredPlatform(
 		id,
 		cfg.Name,
 		compiledRegexFilters,
@@ -158,7 +224,9 @@ func (cfg platformConfig) toRuntime(id string) (*platform.Platform, error) {
 		cfg.ReverseProxyFixedAccountHeader,
 		cfg.AllocationPolicy,
 		cfg.PassiveCircuitBreakerDisabled,
-	), nil
+	)
+	plat.EgressFilter = cfg.EgressFilter
+	return plat, nil
 }
 
 func validatePlatformMissAction(raw string) *ServiceError {
@@ -218,10 +286,8 @@ func validatePlatformAllocationPolicy(raw string) *ServiceError {
 		return nil
 	}
 	return invalidArg(fmt.Sprintf(
-		"allocation_policy: must be %s, %s, or %s",
-		platform.AllocationPolicyBalanced,
-		platform.AllocationPolicyPreferLowLatency,
-		platform.AllocationPolicyPreferIdleIP,
+		"allocation_policy: must be one of %s",
+		platform.AllocationPolicyOptions(),
 	))
 }
 
@@ -258,6 +324,9 @@ func setPlatformAllocationPolicy(cfg *platformConfig, policy string) *ServiceErr
 }
 
 func validatePlatformConfig(cfg *platformConfig, validateRegionFilters bool) *ServiceError {
+	if err := platform.ValidateEgressFilter(cfg.EgressFilter); err != nil {
+		return invalidArg(err.Error())
+	}
 	if validateRegionFilters {
 		if err := platform.ValidateRegionFilters(cfg.RegionFilters); err != nil {
 			return invalidArg(err.Error())
@@ -278,6 +347,7 @@ func (s *ControlPlaneService) compileAndUpsertPlatform(id string, cfg platformCo
 	if err != nil {
 		return model.Platform{}, nil, invalidArg(err.Error())
 	}
+	plat.EgressIntel = s.Pool.EgressIntel
 	mp := cfg.toModel(id, time.Now().UnixNano())
 	if err := s.Engine.UpsertPlatform(mp); err != nil {
 		if errors.Is(err, state.ErrConflict) {
@@ -327,15 +397,16 @@ func (s *ControlPlaneService) GetPlatform(id string) (*PlatformResponse, error) 
 
 // CreatePlatformRequest holds create platform parameters.
 type CreatePlatformRequest struct {
-	Name                             *string  `json:"name"`
-	StickyTTL                        *string  `json:"sticky_ttl"`
-	RegexFilters                     []string `json:"regex_filters"`
-	RegionFilters                    []string `json:"region_filters"`
-	ReverseProxyMissAction           *string  `json:"reverse_proxy_miss_action"`
-	ReverseProxyEmptyAccountBehavior *string  `json:"reverse_proxy_empty_account_behavior"`
-	ReverseProxyFixedAccountHeader   *string  `json:"reverse_proxy_fixed_account_header"`
-	AllocationPolicy                 *string  `json:"allocation_policy"`
-	PassiveCircuitBreakerDisabled    *bool    `json:"passive_circuit_breaker_disabled"`
+	Name                             *string            `json:"name"`
+	StickyTTL                        *string            `json:"sticky_ttl"`
+	RegexFilters                     []string           `json:"regex_filters"`
+	RegionFilters                    []string           `json:"region_filters"`
+	EgressFilter                     model.EgressFilter `json:"egress_filter"`
+	ReverseProxyMissAction           *string            `json:"reverse_proxy_miss_action"`
+	ReverseProxyEmptyAccountBehavior *string            `json:"reverse_proxy_empty_account_behavior"`
+	ReverseProxyFixedAccountHeader   *string            `json:"reverse_proxy_fixed_account_header"`
+	AllocationPolicy                 *string            `json:"allocation_policy"`
+	PassiveCircuitBreakerDisabled    *bool              `json:"passive_circuit_breaker_disabled"`
 }
 
 // CreatePlatform creates a new platform.
@@ -357,6 +428,7 @@ func (s *ControlPlaneService) CreatePlatform(req CreatePlatformRequest) (*Platfo
 
 	// Apply defaults from env and overlay request fields.
 	cfg := s.defaultPlatformConfig(name)
+	cfg.EgressFilter = req.EgressFilter
 	if req.StickyTTL != nil {
 		d, err := time.ParseDuration(*req.StickyTTL)
 		if err != nil {
@@ -406,8 +478,7 @@ func (s *ControlPlaneService) CreatePlatform(req CreatePlatformRequest) (*Platfo
 	// Register in topology pool.
 	// Build the routable view before publish so concurrent readers don't observe
 	// a newly created platform with an empty view.
-	s.Pool.RebuildPlatform(plat)
-	s.Pool.RegisterPlatform(plat)
+	s.Pool.BuildAndRegisterPlatform(plat)
 
 	r := s.withRoutableNodeCount(platformToResponse(mp))
 	return &r, nil
@@ -469,6 +540,19 @@ func (s *ControlPlaneService) UpdatePlatform(id string, patchJSON json.RawMessag
 	} else if ok {
 		cfg.RegexFilters = filters
 	}
+	if value, ok := patch["egress_filter"]; ok {
+		data, err := json.Marshal(value)
+		var filter model.EgressFilter
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err != nil || value == nil || decoder.Decode(&filter) != nil {
+			return nil, invalidArg("egress_filter: invalid exit filter fields")
+		}
+		if current.ID == platform.DefaultPlatformID && filter.Active() {
+			return nil, invalidArg("Default cannot use an egress filter")
+		}
+		cfg.EgressFilter = filter
+	}
 
 	regionFiltersPatched := false
 	if filters, ok, err := patch.optionalStringSlice("region_filters"); err != nil {
@@ -523,6 +607,9 @@ func (s *ControlPlaneService) UpdatePlatform(id string, patchJSON json.RawMessag
 	if err := s.Pool.ReplacePlatform(plat); err != nil {
 		return nil, internal("replace platform in pool", err)
 	}
+	if s.Router != nil {
+		s.Router.PlatformReplaced(plat)
+	}
 
 	r := s.withRoutableNodeCount(platformToResponse(mp))
 	return &r, nil
@@ -564,6 +651,9 @@ func (s *ControlPlaneService) DeletePlatform(id string) error {
 		return internal("delete platform", err)
 	}
 	s.Pool.UnregisterPlatform(id)
+	if s.Router != nil {
+		s.Router.ForgetPlatform(id)
+	}
 	return nil
 }
 
@@ -577,7 +667,12 @@ func (s *ControlPlaneService) ResetPlatformToDefault(id string) (*PlatformRespon
 		return nil, internal("get platform", err)
 	}
 
+	filter, err := s.Engine.GetPlatformEgressFilter(id)
+	if err != nil {
+		return nil, internal("get platform egress filter", err)
+	}
 	cfg := s.defaultPlatformConfig(name)
+	cfg.EgressFilter = filter
 	mp, plat, svcErr := s.compileAndUpsertPlatform(id, cfg)
 	if svcErr != nil {
 		return nil, svcErr
@@ -585,6 +680,9 @@ func (s *ControlPlaneService) ResetPlatformToDefault(id string) (*PlatformRespon
 
 	if err := s.Pool.ReplacePlatform(plat); err != nil {
 		return nil, internal("replace platform in pool", err)
+	}
+	if s.Router != nil {
+		s.Router.PlatformReplaced(plat)
 	}
 
 	r := s.withRoutableNodeCount(platformToResponse(mp))
@@ -608,28 +706,32 @@ type PreviewFilterRequest struct {
 }
 
 type PlatformSpecFilter struct {
-	RegexFilters  []string `json:"regex_filters"`
-	RegionFilters []string `json:"region_filters"`
+	RegexFilters  []string           `json:"regex_filters"`
+	RegionFilters []string           `json:"region_filters"`
+	EgressFilter  model.EgressFilter `json:"egress_filter"`
 }
 
 // NodeSummary is the API response for a node.
 type NodeSummary struct {
-	NodeHash                         string    `json:"node_hash"`
-	CreatedAt                        string    `json:"created_at"`
-	Enabled                          bool      `json:"enabled"`
-	DisplayTag                       string    `json:"display_tag,omitempty"`
-	HasOutbound                      bool      `json:"has_outbound"`
-	LastError                        string    `json:"last_error,omitempty"`
-	CircuitOpenSince                 *string   `json:"circuit_open_since"`
-	FailureCount                     int       `json:"failure_count"`
-	EgressIP                         string    `json:"egress_ip,omitempty"`
-	Region                           string    `json:"region,omitempty"`
-	LastEgressUpdate                 string    `json:"last_egress_update,omitempty"`
-	LastLatencyProbeAttempt          string    `json:"last_latency_probe_attempt,omitempty"`
-	LastAuthorityLatencyProbeAttempt string    `json:"last_authority_latency_probe_attempt,omitempty"`
-	ReferenceLatencyMs               *float64  `json:"reference_latency_ms,omitempty"`
-	LastEgressUpdateAttempt          string    `json:"last_egress_update_attempt,omitempty"`
-	Tags                             []NodeTag `json:"tags"`
+	NodeHash                         string             `json:"node_hash"`
+	CreatedAt                        string             `json:"created_at"`
+	Enabled                          bool               `json:"enabled"`
+	DisplayTag                       string             `json:"display_tag,omitempty"`
+	HasOutbound                      bool               `json:"has_outbound"`
+	LastError                        string             `json:"last_error,omitempty"`
+	CircuitOpenSince                 *string            `json:"circuit_open_since"`
+	FailureCount                     int                `json:"failure_count"`
+	EgressIP                         string             `json:"egress_ip,omitempty"`
+	EgressIntel                      *model.EgressIntel `json:"egress_intel,omitempty"`
+	EgressVerification               string             `json:"egress_verification,omitempty"`
+	Routable                         *bool              `json:"routable,omitempty"`
+	Region                           string             `json:"region,omitempty"`
+	LastEgressUpdate                 string             `json:"last_egress_update,omitempty"`
+	LastLatencyProbeAttempt          string             `json:"last_latency_probe_attempt,omitempty"`
+	LastAuthorityLatencyProbeAttempt string             `json:"last_authority_latency_probe_attempt,omitempty"`
+	ReferenceLatencyMs               *float64           `json:"reference_latency_ms,omitempty"`
+	LastEgressUpdateAttempt          string             `json:"last_egress_update_attempt,omitempty"`
+	Tags                             []NodeTag          `json:"tags"`
 }
 
 // IsHealthyAndEnabled follows the node-summary health rule used by API/UI
@@ -668,6 +770,22 @@ func (s *ControlPlaneService) nodeEntryToSummary(h node.Hash, entry *node.NodeEn
 	egressIP := entry.GetEgressIP()
 	if egressIP.IsValid() {
 		ns.EgressIP = egressIP.String()
+		if s.Pool != nil {
+			if intel, ok := s.Pool.EgressIntel(egressIP); ok {
+				ns.EgressIntel = &intel
+			}
+		}
+		verification := entry.EgressVerification()
+		switch {
+		case verification.IP != egressIP:
+			ns.EgressVerification = "pending"
+		case !verification.Stable:
+			ns.EgressVerification = "unverified"
+		case time.Since(verification.CheckedAt) >= platform.EgressVerificationTTL:
+			ns.EgressVerification = "expired"
+		default:
+			ns.EgressVerification = "stable"
+		}
 		ns.Region = entry.GetRegion(nil)
 		if s.GeoIP != nil {
 			ns.Region = entry.GetRegion(s.GeoIP.Lookup)
@@ -732,6 +850,7 @@ func (s *ControlPlaneService) PreviewFilter(req PreviewFilterRequest) ([]NodeSum
 
 	var regexFilters []*regexp.Regexp
 	var regionFilters []string
+	var egressFilter model.EgressFilter
 
 	if hasPlatformID {
 		plat, ok := s.Pool.GetPlatform(*req.PlatformID)
@@ -740,6 +859,7 @@ func (s *ControlPlaneService) PreviewFilter(req PreviewFilterRequest) ([]NodeSum
 		}
 		regexFilters = plat.RegexFilters
 		regionFilters = plat.RegionFilters
+		egressFilter = plat.EgressFilter
 	} else {
 		compiled, err := platform.CompileRegexFilters(req.PlatformSpec.RegexFilters)
 		if err != nil {
@@ -747,10 +867,15 @@ func (s *ControlPlaneService) PreviewFilter(req PreviewFilterRequest) ([]NodeSum
 		}
 		regexFilters = compiled
 		regionFilters = req.PlatformSpec.RegionFilters
+		egressFilter = req.PlatformSpec.EgressFilter
 		if err := platform.ValidateRegionFilters(regionFilters); err != nil {
 			return nil, invalidArg(err.Error())
 		}
 	}
+	if err := platform.ValidateEgressFilter(egressFilter); err != nil {
+		return nil, invalidArg(err.Error())
+	}
+	preview := &platform.Platform{RegexFilters: regexFilters, RegionFilters: regionFilters, EgressFilter: egressFilter, EgressIntel: s.Pool.EgressIntel}
 
 	var subLookup node.SubLookupFunc
 	if s.Pool != nil {
@@ -758,19 +883,21 @@ func (s *ControlPlaneService) PreviewFilter(req PreviewFilterRequest) ([]NodeSum
 	}
 	var result []NodeSummary
 	s.Pool.Range(func(h node.Hash, entry *node.NodeEntry) bool {
-		if !entry.MatchRegexs(regexFilters, subLookup) {
+		if !s.Pool.MatchesPlatformLabels(preview, entry, subLookup) {
 			return true
 		}
-		if len(regionFilters) > 0 {
-			region := entry.GetRegion(nil)
-			if s.GeoIP != nil {
-				region = entry.GetRegion(s.GeoIP.Lookup)
-			}
-			if !platform.MatchRegionFilter(region, regionFilters) {
+		ip := entry.GetEgressIP()
+		if egressFilter.Active() {
+			intel, ok := s.Pool.EgressIntel(ip)
+			if !ok || !intel.Matches(egressFilter) {
 				return true
 			}
 		}
-		result = append(result, s.nodeEntryToSummary(h, entry))
+		summary := s.nodeEntryToSummary(h, entry)
+		routable := entry.IsHealthy() && ip.IsValid() && entry.HasLatency() &&
+			!entry.IsDisabledBySubscriptions(subLookup) && preview.AllowsEgress(entry, ip)
+		summary.Routable = &routable
+		result = append(result, summary)
 		return true
 	})
 	return result, nil

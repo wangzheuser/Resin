@@ -1,3 +1,4 @@
+import { allocationPolicyLabel } from "../platforms/constants";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, RefreshCw, RotateCcw, Save, Sparkles } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -77,11 +78,7 @@ const FIELD_LABELS: Record<keyof RuntimeConfig, string> = {
   cache_flush_dirty_threshold: "缓存刷盘脏阈值",
 };
 
-const ALLOCATION_POLICY_LABELS: Record<string, string> = {
-  BALANCED: "均衡",
-  PREFER_LOW_LATENCY: "优先低延迟",
-  PREFER_IDLE_IP: "优先空闲出口 IP",
-};
+const ALLOCATION_POLICY_LABELS: Record<string, string> = allocationPolicyLabel;
 
 const MISS_ACTION_LABELS: Record<string, string> = {
   TREAT_AS_EMPTY: "按空账号处理",

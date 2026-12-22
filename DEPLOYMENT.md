@@ -1,5 +1,25 @@
 # 本机 Resin Docker 部署
 
+## 平台出口筛选标识（2026-11-19）
+
+本机镜像版本为 `local-egress-labels`，镜像 ID 为 `sha256:d4eb5d373c522feb416d53cf748a0e14b263f51f4b97446e05785bf74fd3755a`。镜像为 Linux amd64，构建参数为 `VERSION=local-egress-labels`、`GIT_COMMIT=6de32cf-local`。平台列表按实际规则显示本地公开名单或 IPQS，并单独列出缺少判定数据的出口。本次发布沿用原卷，SQLite 结构为 state 9/cache 4。
+
+验收时健康和就绪检查均返回 200，原有 21 个订阅可读。中英文卡片、两个预设及实时预览通过。无 IPQS 密钥时，`LowRisk` 返回 503。重启复测后 `PublicLists` 恢复 2 个可用出口，真实 HTTPS 代理返回 200；抽查一条节点的实际出口与分配记录一致，另一条出现不一致。出口筛选依据是节点的复测记录，实际链路的一致性仍有缺口。
+
+如需恢复上一版，执行 `docker tag resin-local-rollback:egress-labels-20261119 resin-resin`，再执行 `docker compose up -d --no-deps --no-build resin`。恢复标签对应部署前的 `local-public-egress` 镜像，回退此版本可直接复用原卷。
+
+## 公开数据出口筛选
+
+本地镜像版本为 `local-public-egress`。数据源状态位于 `GET /api/v1/egress-intel/sources`，快照保存在现有缓存卷的 `public-egress` 目录，SQLite 结构维持 state 9/cache 4。部署后的分类预览需核对数据版本、IPv4/IPv6 覆盖和实际入池情况。
+
+回退到 `resin-local-rollback:public-egress-20261118` 前，先停用新增平台的调用方，并删除本次新建的 `ResidentialCandidate`、`PublicLists` 或恢复受影响的原平台规则。旧程序会忽略这两个新增 JSON 条件，保留专用平台直接回退可能放宽选路。核对新加入的其他平台后，用下文的本地镜像标签回退方式只重建 Resin，复用原卷。部署前的一致性备份保存在本地受限目录 `.codex-artifacts/public-egress-20261118T134131Z`。
+
+## 出口 IP 分类
+
+本地部署使用 `docker compose build resin` 和 `docker compose up -d --no-deps --no-build resin`。可选的 `RESIN_IPQS_API_KEY` 从本机 `.env` 注入。未配置密钥时，已有订阅可继续代理，需分类的专用平台会等待检测数据。
+
+该版本从 state 8/cache 3 升级到 state 9/cache 4。回退前先让调用方停用专用平台，保存本次升级后的 SQLite 一致性备份，并记录这些平台的 ID。停 Resin 后，在事务里移除本次新建的专用平台或恢复旧规则，再按 `internal/state/migrations/state/000009_platform_egress_filter.down.sql` 与 `internal/state/migrations/cache/000004_egress_intel.down.sql` 降级，将相应 `schema_migrations` 版本恢复到 8 和 3。通过完整性检查后，用 `resin-local-rollback:egress-classification-20261118` 恢复本地镜像，只重建 Resin 并复用原卷。升级和降级已在 SQLite 副本演练。
+
 核查日期：2026-09-29。工作目录为 `E:/projects/github_projects/Resin`，Compose 项目名和服务名均为 `resin`。
 
 ## 操作入口

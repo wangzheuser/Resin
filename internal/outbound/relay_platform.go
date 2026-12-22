@@ -266,7 +266,7 @@ func (d *platformRelayDialer) snapshotCandidates(
 			stats.missing++
 			continue
 		}
-		if !entry.IsHealthy() {
+		if !entry.IsHealthy() || !relayPlatform.AllowsEgress(entry, entry.GetEgressIP()) {
 			stats.unhealthy++
 			continue
 		}

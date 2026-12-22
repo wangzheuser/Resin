@@ -3,6 +3,7 @@ package routing
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/netip"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 var (
 	ErrPlatformNotFound = errors.New("platform not found")
+	errPlatformChanged  = errors.New("platform replaced during allocation")
 )
 
 type PoolAccessor interface {
@@ -95,7 +97,7 @@ const (
 )
 
 func (r *Router) RouteRequest(platName, account, target string) (RouteResult, error) {
-	return r.routeRequest(platName, account, target, nil)
+	return r.routeRequest(platName, account, target, routeOptions{})
 }
 
 // RouteRequestExcluding selects a route while excluding egress IPs already failed by this request.
@@ -103,32 +105,40 @@ func (r *Router) RouteRequestExcluding(
 	platName, account, target string,
 	excludedEgressIPs map[netip.Addr]struct{},
 ) (RouteResult, error) {
-	return r.routeRequest(platName, account, target, excludedEgressIPs)
+	return r.routeRequest(platName, account, target, routeOptions{excluded: excludedEgressIPs})
 }
 
-func (r *Router) routeRequest(
-	platName, account, target string,
-	excludedEgressIPs map[netip.Addr]struct{},
-) (RouteResult, error) {
-	plat, err := r.resolvePlatform(platName)
-	if err != nil {
-		return RouteResult{}, err
+func (r *Router) routeRequest(platName, account, target string, opts routeOptions) (RouteResult, error) {
+	for range livePickAttempts {
+		plat, err := r.resolvePlatform(platName)
+		if err != nil {
+			return RouteResult{}, err
+		}
+		result, err := r.routePlatform(plat, account, target, opts)
+		if err != errPlatformChanged {
+			return result, err
+		}
 	}
+	return RouteResult{}, ErrNoAvailableNodes
+}
 
+func (r *Router) routePlatform(plat *platform.Platform, account, target string, opts routeOptions) (RouteResult, error) {
+	var err error
 	targetDomain := netutil.ExtractDomain(target)
 	state := r.ensurePlatformState(plat.ID)
-	effectiveExcluded := excludedEgressIPs
 	failedEgress, hasFailedEgress := r.targetEgress.failedLeaseEgress(plat.ID, account)
 	if hasFailedEgress {
-		effectiveExcluded = make(map[netip.Addr]struct{}, len(excludedEgressIPs)+1)
-		for ip := range excludedEgressIPs {
-			effectiveExcluded[ip] = struct{}{}
-		}
-		effectiveExcluded[failedEgress] = struct{}{}
+		excluded := make(map[netip.Addr]struct{}, len(opts.excluded)+1)
+		maps.Copy(excluded, opts.excluded)
+		excluded[failedEgress] = struct{}{}
+		opts.excluded = excluded
 	}
 	var result RouteResult
 	if account == "" || r.shouldBypassNewStickyLease(state, account) {
-		result, err = r.routeRandom(plat, state, targetDomain, effectiveExcluded)
+		if opts.ttl > 0 {
+			return RouteResult{}, ErrNoAvailableNodes
+		}
+		result, err = r.allocate(plat, state, targetDomain, opts, false)
 	} else {
 		result, err = r.routeSticky(
 			plat,
@@ -136,14 +146,24 @@ func (r *Router) routeRequest(
 			account,
 			targetDomain,
 			time.Now(),
-			effectiveExcluded,
+			opts,
 		)
 	}
 	if err != nil {
 		return RouteResult{}, err
 	}
+	if !r.validEgressRoute(plat, result) {
+		if result.LeaseCreated {
+			r.DeleteLeaseIfMatch(plat.ID, account, result.NodeHash, result.EgressIP)
+		}
+		return RouteResult{}, ErrNoAvailableNodes
+	}
 	if hasFailedEgress && result.EgressIP != failedEgress {
 		r.targetEgress.clearFailedLeaseEgress(plat.ID, account)
+	}
+	if opts.use != nil && opts.use.stats == nil {
+		state.IPLoadStats.changeActive(result.EgressIP, 1)
+		opts.use.stats, opts.use.ip = state.IPLoadStats, result.EgressIP
 	}
 	result = withPlatformContext(plat, result)
 	if r.nodeTagResolver != nil {
@@ -182,6 +202,23 @@ func (r *Router) resolvePlatform(platName string) (*platform.Platform, error) {
 	return p, nil
 }
 
+func (r *Router) RequiresClassifiedEgress(name string) bool {
+	if r == nil || r.pool == nil || name == "" {
+		return false
+	}
+	plat, err := r.resolvePlatform(name)
+	return err == nil && plat.EgressFilter.Active()
+}
+
+func (r *Router) validEgressRoute(plat *platform.Platform, route RouteResult) bool {
+	if !plat.EgressFilter.Active() && !plat.AllocationPolicy.ByIP() {
+		return true
+	}
+	entry, ok := r.pool.GetEntry(route.NodeHash)
+	return ok && entry.IsHealthy() && entry.GetEgressIP() == route.EgressIP && plat.View().Contains(route.NodeHash) &&
+		plat.AllowsEgress(entry, route.EgressIP)
+}
+
 func (r *Router) ensurePlatformState(platformID string) *PlatformRoutingState {
 	state, _ := r.states.LoadOrCompute(platformID, func() (*PlatformRoutingState, bool) {
 		return NewPlatformRoutingState(), false
@@ -189,26 +226,16 @@ func (r *Router) ensurePlatformState(platformID string) *PlatformRoutingState {
 	return state
 }
 
-func (r *Router) routeRandom(
-	plat *platform.Platform,
-	state *PlatformRoutingState,
-	targetDomain string,
-	excludedEgressIPs map[netip.Addr]struct{},
-) (RouteResult, error) {
-	h, entry, err := r.selectLiveRandomRoute(
-		plat,
-		state.IPLoadStats,
-		targetDomain,
-		excludedEgressIPs,
-	)
+func (r *Router) allocate(plat *platform.Platform, state *PlatformRoutingState, target string, opts routeOptions, sticky bool) (RouteResult, error) {
+	if plat.AllocationPolicy.ByIP() {
+		return r.allocateIP(plat, state.IPLoadStats, target, opts, sticky)
+	}
+	h, entry, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, target, opts.excluded)
 	if err != nil {
 		return RouteResult{}, err
 	}
-	return RouteResult{
-		NodeHash:     h,
-		EgressIP:     entry.GetEgressIP(),
-		LeaseCreated: false,
-	}, nil
+	ip := entry.GetEgressIP()
+	return RouteResult{NodeHash: h, EgressIP: ip, LeaseCreated: sticky}, nil
 }
 
 func (r *Router) routeSticky(
@@ -217,7 +244,7 @@ func (r *Router) routeSticky(
 	account string,
 	targetDomain string,
 	now time.Time,
-	excludedEgressIPs map[netip.Addr]struct{},
+	opts routeOptions,
 ) (RouteResult, error) {
 	nowNs := now.UnixNano()
 	var result RouteResult
@@ -233,7 +260,7 @@ func (r *Router) routeSticky(
 			nowNs,
 			current,
 			loaded,
-			excludedEgressIPs,
+			opts,
 		)
 		if err != nil {
 			routeErr = err
@@ -255,7 +282,7 @@ func (r *Router) decideStickyLease(
 	nowNs int64,
 	current Lease,
 	loaded bool,
-	excludedEgressIPs map[netip.Addr]struct{},
+	opts routeOptions,
 ) (Lease, xsync.ComputeOp, RouteResult, error) {
 	hadPreviousLease := loaded
 	invalidation := leaseInvalidationNone
@@ -272,11 +299,11 @@ func (r *Router) decideStickyLease(
 			current,
 			targetDomain,
 			nowNs,
-			excludedEgressIPs,
+			opts.excluded,
 		); ok {
 			return newLease, xsync.UpdateOp, hitResult, nil
 		}
-		_, explicitlyExcluded := excludedEgressIPs[current.EgressIP]
+		_, explicitlyExcluded := opts.excluded[current.EgressIP]
 		if !explicitlyExcluded && !r.targetEgress.isOpen(plat.ID, current.EgressIP, targetDomain) {
 			if newLease, rotatedResult, ok := r.tryLeaseSameIPRotation(plat, account, current, targetDomain, nowNs); ok {
 				return newLease, xsync.UpdateOp, rotatedResult, nil
@@ -295,7 +322,7 @@ func (r *Router) decideStickyLease(
 		current,
 		hadPreviousLease,
 		invalidation,
-		excludedEgressIPs,
+		opts,
 	)
 }
 
@@ -309,24 +336,32 @@ func (r *Router) createOrAbortStickyLease(
 	previous Lease,
 	hadPreviousLease bool,
 	invalidation leaseInvalidationReason,
-	excludedEgressIPs map[netip.Addr]struct{},
+	opts routeOptions,
 ) (Lease, xsync.ComputeOp, RouteResult, error) {
+	// The IP-first picker commits load with the choice. Legacy P2C must
+	// continue to score the prior lease until after its replacement is picked.
+	if plat.AllocationPolicy.ByIP() {
+		r.cleanupPreviousLease(state, previous, hadPreviousLease, invalidation, plat.ID, account)
+	}
 	newLease, createdResult, err := r.createLease(
 		plat,
 		state,
 		targetDomain,
 		now,
 		nowNs,
-		excludedEgressIPs,
+		opts,
 	)
-	if err != nil {
+	if !plat.AllocationPolicy.ByIP() {
 		r.cleanupPreviousLease(state, previous, hadPreviousLease, invalidation, plat.ID, account)
+		if err == nil {
+			state.IPLoadStats.Inc(newLease.EgressIP)
+		}
+	}
+	if err != nil || !createdResult.LeaseCreated {
 		lease, op := abortLeaseCreate(previous, hadPreviousLease)
-		return lease, op, RouteResult{}, err
+		return lease, op, createdResult, err
 	}
 
-	r.cleanupPreviousLease(state, previous, hadPreviousLease, invalidation, plat.ID, account)
-	state.IPLoadStats.Inc(newLease.EgressIP)
 	r.emitLeaseEvent(LeaseEvent{
 		Type:       LeaseCreate,
 		PlatformID: plat.ID,
@@ -352,7 +387,8 @@ func (r *Router) tryLeaseHit(
 		return Lease{}, RouteResult{}, false
 	}
 	entry, ok := r.pool.GetEntry(current.NodeHash)
-	if !ok || !plat.View().Contains(current.NodeHash) || entry.GetEgressIP() != current.EgressIP {
+	if !ok || !entry.IsHealthy() || !plat.View().Contains(current.NodeHash) || entry.GetEgressIP() != current.EgressIP ||
+		!plat.AllowsEgress(entry, current.EgressIP) {
 		return Lease{}, RouteResult{}, false
 	}
 
@@ -414,34 +450,28 @@ func (r *Router) createLease(
 	targetDomain string,
 	now time.Time,
 	nowNs int64,
-	excludedEgressIPs map[netip.Addr]struct{},
+	opts routeOptions,
 ) (Lease, RouteResult, error) {
-	h, entry, err := r.selectLiveRandomRoute(
-		plat,
-		state.IPLoadStats,
-		targetDomain,
-		excludedEgressIPs,
-	)
+	result, err := r.allocate(plat, state, targetDomain, opts, true)
 	if err != nil {
 		return Lease{}, RouteResult{}, err
 	}
 	ttl := plat.StickyTTLNs
+	if opts.ttl > 0 {
+		ttl = int64(opts.ttl)
+	}
 	if ttl <= 0 {
 		ttl = int64(24 * time.Hour) // Default safeguard
 	}
 
 	lease := Lease{
-		NodeHash:       h,
-		EgressIP:       entry.GetEgressIP(),
+		NodeHash:       result.NodeHash,
+		EgressIP:       result.EgressIP,
 		CreatedAtNs:    nowNs,
 		ExpiryNs:       now.Add(time.Duration(ttl)).UnixNano(),
 		LastAccessedNs: nowNs,
 	}
-	return lease, RouteResult{
-		NodeHash:     lease.NodeHash,
-		EgressIP:     lease.EgressIP,
-		LeaseCreated: true,
-	}, nil
+	return lease, result, nil
 }
 
 func (r *Router) cleanupPreviousLease(
@@ -498,8 +528,9 @@ func (r *Router) selectLiveRandomRoute(
 	excludedEgressIPs map[netip.Addr]struct{},
 ) (node.Hash, *node.NodeEntry, error) {
 	var lastMissing node.Hash
+	var requireLiveFilter bool
 	for i := 0; i < livePickAttempts; i++ {
-		filterNeeded := len(excludedEgressIPs) > 0 || r.targetEgress.hasOpen(plat.ID, targetDomain)
+		filterNeeded := requireLiveFilter || len(excludedEgressIPs) > 0 || r.targetEgress.hasOpen(plat.ID, targetDomain)
 		var eligible func(node.Hash, *node.NodeEntry) bool
 		if filterNeeded {
 			eligible = func(_ node.Hash, entry *node.NodeEntry) bool {
@@ -507,7 +538,7 @@ func (r *Router) selectLiveRandomRoute(
 				if _, excluded := excludedEgressIPs[ip]; excluded {
 					return false
 				}
-				return !r.targetEgress.isOpen(plat.ID, ip, targetDomain)
+				return plat.AllowsEgress(entry, ip) && !r.targetEgress.isOpen(plat.ID, ip, targetDomain)
 			}
 		}
 		h, err := randomRouteFiltered(
@@ -524,7 +555,10 @@ func (r *Router) selectLiveRandomRoute(
 		}
 		entry, ok := r.pool.GetEntry(h)
 		if ok {
-			return h, entry, nil
+			if plat.AllowsEgress(entry, entry.GetEgressIP()) {
+				return h, entry, nil
+			}
+			requireLiveFilter = true
 		}
 		lastMissing = h
 	}
@@ -546,9 +580,9 @@ func chooseSameIPRotationCandidate(
 	bestKnownLatency := time.Duration(math.MaxInt64)
 	fallbackHash := node.Zero
 
-	plat.View().Range(func(h node.Hash) bool {
+	visit := func(h node.Hash) bool {
 		entry, ok := pool.GetEntry(h)
-		if !ok || entry.GetEgressIP() != targetIP {
+		if !ok || !entry.IsHealthy() || entry.GetEgressIP() != targetIP || !plat.AllowsEgress(entry, targetIP) {
 			return true
 		}
 		if fallbackHash == node.Zero {
@@ -561,7 +595,14 @@ func chooseSameIPRotationCandidate(
 			bestKnownHash = h
 		}
 		return true
-	})
+	}
+	if index := plat.EgressIndex(); index != nil {
+		for _, h := range index.Members(targetIP) {
+			visit(h)
+		}
+	} else {
+		plat.View().Range(visit)
+	}
 
 	if bestKnownHash != node.Zero {
 		return bestKnownHash, true
@@ -634,7 +675,7 @@ func (r *Router) UpsertLease(ml model.Lease) error {
 	state := r.ensurePlatformState(platformID)
 	lease := Lease{
 		NodeHash:       h,
-		EgressIP:       ip,
+		EgressIP:       ip.Unmap(),
 		CreatedAtNs:    ml.CreatedAtNs,
 		ExpiryNs:       ml.ExpiryNs,
 		LastAccessedNs: ml.LastAccessedNs,
@@ -643,10 +684,9 @@ func (r *Router) UpsertLease(ml model.Lease) error {
 	eventType := LeaseCreate
 	_, _ = state.Leases.leases.Compute(account, func(current Lease, loaded bool) (Lease, xsync.ComputeOp) {
 		if loaded {
-			state.Leases.stats.Dec(current.EgressIP)
 			eventType = LeaseReplace
 		}
-		state.Leases.stats.Inc(lease.EgressIP)
+		state.Leases.stats.replace(current.EgressIP, lease.EgressIP)
 		return lease, xsync.UpdateOp
 	})
 
@@ -672,7 +712,12 @@ func (r *Router) SnapshotIPLoad(platformID string) map[netip.Addr]int64 {
 
 // RestoreLeases restores leases from persistence during bootstrap.
 func (r *Router) RestoreLeases(leases []model.Lease) {
+	now := time.Now().UnixNano()
 	for _, ml := range leases {
+		if ml.ExpiryNs < now {
+			r.emitLeaseEvent(LeaseEvent{Type: LeaseExpire, PlatformID: ml.PlatformID, Account: ml.Account, CreatedAtNs: ml.CreatedAtNs})
+			continue
+		}
 		h, err := node.ParseHex(ml.NodeHash)
 		if err != nil {
 			continue
@@ -688,7 +733,7 @@ func (r *Router) RestoreLeases(leases []model.Lease) {
 
 		l := Lease{
 			NodeHash:       h,
-			EgressIP:       ip,
+			EgressIP:       ip.Unmap(),
 			CreatedAtNs:    ml.CreatedAtNs,
 			ExpiryNs:       ml.ExpiryNs,
 			LastAccessedNs: ml.LastAccessedNs,

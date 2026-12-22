@@ -2076,3 +2076,46 @@ func TestAPIContract_MetricsEndpoints(t *testing.T) {
 	}
 	assertErrorCode(t, rec, "INVALID_ARGUMENT")
 }
+
+func TestAPIContract_AllocationPolicies(t *testing.T) {
+	srv, cp, _ := newControlPlaneTestServer(t)
+	const path = "/api/v1/platforms"
+	for _, policy := range []string{"BALANCED", "PREFER_LOW_LATENCY", "PREFER_IDLE_IP", "PREFER_UNUSED_IP", "ROUND_ROBIN_IP", "RANDOM_IP", "LEAST_CONNECTIONS"} {
+		t.Run(policy, func(t *testing.T) {
+			rec := doJSONRequest(t, srv, http.MethodPost, path, map[string]string{"name": "allocation-" + policy, "allocation_policy": policy}, true)
+			if rec.Code != http.StatusCreated {
+				t.Fatal(rec.Code, rec.Body.String())
+			}
+			data := decodeJSONMap(t, rec)
+			if data["allocation_policy"] != policy {
+				t.Fatal(data)
+			}
+			id := data["id"].(string)
+			endpoint := path + "/" + id
+			rec = doJSONRequest(t, srv, http.MethodPost, endpoint+"/actions/reset-to-default", nil, true)
+			if rec.Code != http.StatusOK || decodeJSONMap(t, rec)["allocation_policy"] != "BALANCED" {
+				t.Fatal(rec.Code, rec.Body.String())
+			}
+			rec = doJSONRequest(t, srv, http.MethodPatch, endpoint, map[string]string{"allocation_policy": policy}, true)
+			if rec.Code != http.StatusOK {
+				t.Fatal(rec.Code, rec.Body.String())
+			}
+			stored, err := cp.Engine.GetPlatform(id)
+			if err != nil || stored.AllocationPolicy != policy {
+				t.Fatal(err, stored)
+			}
+			plat, ok := cp.Pool.GetPlatform(id)
+			if !ok || string(plat.AllocationPolicy) != policy {
+				t.Fatal("runtime policy mismatch")
+			}
+			rec = doJSONRequest(t, srv, http.MethodGet, endpoint, nil, true)
+			if rec.Code != http.StatusOK || decodeJSONMap(t, rec)["allocation_policy"] != policy {
+				t.Fatal(rec.Code, rec.Body.String())
+			}
+		})
+	}
+	rec := doJSONRequest(t, srv, http.MethodPost, path, map[string]string{"name": "invalid", "allocation_policy": "INVALID"}, true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatal(rec.Code)
+	}
+}

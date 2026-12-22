@@ -2,6 +2,7 @@ package routing_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"regexp"
 	"sync"
@@ -22,6 +23,40 @@ import (
 
 const platID = "test-plat"
 const platName = "TestPlat"
+
+func TestClassifiedPlatformRechecksStickyAndRandomRoutes(t *testing.T) {
+	for _, policy := range []platform.AllocationPolicy{platform.AllocationPolicyBalanced, platform.AllocationPolicyPreferUnusedIP, platform.AllocationPolicyRoundRobinIP, platform.AllocationPolicyRandomIP, platform.AllocationPolicyLeastConnections} {
+		t.Run(string(policy), func(t *testing.T) {
+			pool, subs := setupPool(t)
+			hash := makeRoutableNode(t, pool, subs, `{"type":"ss","server":"fake.example","tag":"Home"}`,
+				"203.0.113.10", "example.com", time.Millisecond)
+			entry, _ := pool.GetEntry(hash)
+			ip := entry.GetEgressIP()
+			plat, _ := pool.GetPlatform(platID)
+			plat.AllocationPolicy = policy
+			plat.EgressFilter.ResidentialOnly = true
+			intel := model.EgressIntel{NetworkType: "datacenter", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+			plat.EgressIntel = func(netip.Addr) (model.EgressIntel, bool) { return intel, true }
+			entry.RecordEgressVerification(ip, time.Now(), true)
+			pool.RebuildPlatform(plat)
+			router := makeRouter(pool, nil)
+			if _, err := router.RouteRequest(platName, "", "example.com"); !errors.Is(err, routing.ErrNoAvailableNodes) {
+				t.Fatalf("datacenter with home label: %v", err)
+			}
+			intel.NetworkType = "residential"
+			pool.RebuildPlatform(plat)
+			if result, err := router.RouteRequest(platName, "sticky", "example.com"); err != nil || result.EgressIP != ip {
+				t.Fatalf("fresh classified egress: %+v, %v", result, err)
+			}
+			intel.ExpiresAt = time.Now().Unix()
+			for _, account := range []string{"sticky", ""} {
+				if _, err := router.RouteRequest(platName, account, "example.com"); !errors.Is(err, routing.ErrNoAvailableNodes) {
+					t.Fatalf("expired egress for %q: %v", account, err)
+				}
+			}
+		})
+	}
+}
 
 // makeEntry creates a node with outbound, egress IP, and latency filled in
 // so it passes platform.PassesFilter automatically.

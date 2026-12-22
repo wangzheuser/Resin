@@ -1,6 +1,7 @@
 export type PlatformMissAction = "TREAT_AS_EMPTY" | "REJECT";
 export type PlatformEmptyAccountBehavior = "RANDOM" | "FIXED_HEADER" | "ACCOUNT_HEADER_RULE";
-export type PlatformAllocationPolicy = "BALANCED" | "PREFER_LOW_LATENCY" | "PREFER_IDLE_IP";
+export type PlatformAllocationPolicy = (typeof import("./constants").allocationPolicies)[number];
+export type EgressFilter = { residential_only: boolean; max_risk_score: number | null; residential_candidate?: boolean; public_lists_clear?: boolean };
 
 export type Platform = {
   id: string;
@@ -9,6 +10,10 @@ export type Platform = {
   regex_filters: string[];
   region_filters: string[];
   routable_node_count: number;
+  egress_filter: EgressFilter;
+  routable_egress_count: number;
+  pending_egress_count: number;
+  egress_exclusion_counts?: Partial<Record<"pending" | "expired" | "missing_data" | "policy" | "verification", number>>;
   reverse_proxy_miss_action: PlatformMissAction;
   reverse_proxy_empty_account_behavior: PlatformEmptyAccountBehavior;
   reverse_proxy_fixed_account_header: string;
@@ -29,6 +34,7 @@ export type PlatformCreateInput = {
   sticky_ttl?: string;
   regex_filters?: string[];
   region_filters?: string[];
+  egress_filter?: EgressFilter;
   reverse_proxy_miss_action?: PlatformMissAction;
   reverse_proxy_empty_account_behavior?: PlatformEmptyAccountBehavior;
   reverse_proxy_fixed_account_header?: string;
@@ -41,6 +47,7 @@ export type PlatformUpdateInput = {
   sticky_ttl?: string;
   regex_filters?: string[];
   region_filters?: string[];
+  egress_filter?: EgressFilter;
   reverse_proxy_miss_action?: PlatformMissAction;
   reverse_proxy_empty_account_behavior?: PlatformEmptyAccountBehavior;
   reverse_proxy_fixed_account_header?: string;

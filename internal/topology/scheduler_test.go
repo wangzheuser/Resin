@@ -854,6 +854,7 @@ func TestScheduler_Tick_UpdatesDueSubscriptionsInParallel(t *testing.T) {
 
 	pool := newTestPool(subMgr)
 	releaseFetch := make(chan struct{})
+	defer close(releaseFetch)
 	allStarted := make(chan struct{})
 	var started atomic.Int32
 	fetcher := func(url string) ([]byte, error) {
@@ -881,16 +882,8 @@ func TestScheduler_Tick_UpdatesDueSubscriptionsInParallel(t *testing.T) {
 	case <-done:
 		// The periodic scan must return while the bounded refresh workers run;
 		// otherwise one slow batch delays all later due checks.
-	default:
-		t.Fatal("tick should return without waiting for in-flight due refreshes")
-	}
-
-	close(releaseFetch)
-
-	select {
-	case <-done:
 	case <-time.After(time.Second):
-		t.Fatal("tick did not finish after fetchers were released")
+		t.Fatal("tick should return without waiting for in-flight due refreshes")
 	}
 
 	if got := started.Load(); got != 2 {

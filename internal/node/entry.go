@@ -31,11 +31,12 @@ type NodeEntry struct {
 	LastError       string
 
 	// Atomic dynamic fields for concurrent hot-path reads.
-	FailureCount     atomic.Int32
-	CircuitOpenSince atomic.Int64               // unix-nano; 0 = not open
-	egressIP         atomic.Pointer[netip.Addr] // nil before first store
-	egressRegion     atomic.Pointer[string]     // lowercase country code from probe trace; nil when unknown
-	LastEgressUpdate atomic.Int64               // unix-nano of last successful egress-IP sample
+	FailureCount       atomic.Int32
+	CircuitOpenSince   atomic.Int64               // unix-nano; 0 = not open
+	egressIP           atomic.Pointer[netip.Addr] // nil before first store
+	egressVerification atomic.Pointer[EgressVerification]
+	egressRegion       atomic.Pointer[string] // lowercase country code from probe trace; nil when unknown
+	LastEgressUpdate   atomic.Int64           // unix-nano of last successful egress-IP sample
 	// Probe-attempt timestamps (unix-nano). These are updated regardless of
 	// probe success/failure, and are used by probe schedulers.
 	LastLatencyProbeAttempt          atomic.Int64
@@ -231,7 +232,34 @@ func (e *NodeEntry) GetEgressIP() netip.Addr {
 
 // SetEgressIP stores the node's egress IP.
 func (e *NodeEntry) SetEgressIP(ip netip.Addr) {
+	ip = ip.Unmap()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.GetEgressIP() != ip {
+		e.egressVerification.Store(nil)
+	}
 	e.egressIP.Store(&ip)
+}
+
+type EgressVerification struct {
+	IP        netip.Addr
+	CheckedAt time.Time
+	Stable    bool
+}
+
+func (e *NodeEntry) EgressVerification() EgressVerification {
+	if verification := e.egressVerification.Load(); verification != nil {
+		return *verification
+	}
+	return EgressVerification{}
+}
+
+func (e *NodeEntry) RecordEgressVerification(ip netip.Addr, checkedAt time.Time, stable bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.GetEgressIP() == ip {
+		e.egressVerification.Store(&EgressVerification{ip, checkedAt, stable})
+	}
 }
 
 // GetEgressRegion returns the node's stored region from probe metadata,

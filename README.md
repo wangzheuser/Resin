@@ -198,6 +198,19 @@ First, understand two core concepts:
 - **Platform**: An isolated node pool. You can build it with filters (for example, only US nodes). Resin provides a default `Default` platform containing all available nodes.
 - **Account**: A unique business identity (for example `Tom` or `user_1`). For requests carrying an Account, Resin anchors traffic to a dedicated high-quality outbound node. If that node fails, Resin retries seamlessly and switches to another node with the same IP.
 
+### Node allocation policies
+
+The platform field `allocation_policy` defaults to `BALANCED`. It and `PREFER_LOW_LATENCY` / `PREFER_IDLE_IP` compare two node candidates. Four more policies choose a distinct egress IP first and then a node behind it. Having more nodes behind an IP does not give it more votes.
+
+| Policy | New assignments |
+| --- | --- |
+| `PREFER_UNUSED_IP` | Prefer zero leases, then the fewest leases. Not exclusive. |
+| `ROUND_ROBIN_IP` | Cycle through eligible IPs using one cursor per platform. |
+| `RANDOM_IP` | Choose uniformly among eligible IPs. Repeats are possible. |
+| `LEAST_CONNECTIONS` | Prefer the fewest in-flight proxy requests and tunnels, not idle sockets. |
+
+Valid sticky leases take precedence. Anonymous requests do not create leases. Counters are local to each platform and instance. Restarts restore valid leases, not cursors or in-flight counts. New browser sessions also use these four policies. Before downgrading, revert platform and environment defaults to a supported policy.
+
 ### Sticky proxy access formats
 
 #### Method 1: Forward proxy (HTTP Proxy / SOCKS5)

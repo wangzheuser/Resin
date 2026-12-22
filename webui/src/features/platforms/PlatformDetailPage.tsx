@@ -20,6 +20,7 @@ import { clearAllPlatformLeases, deletePlatform, getPlatform, resetPlatform, upd
 import {
   allocationPolicies,
   allocationPolicyLabel,
+  allocationPolicyHint,
   emptyAccountBehaviorLabel,
   emptyAccountBehaviors,
   missActionLabel,
@@ -35,6 +36,7 @@ import {
 } from "./formModel";
 import { PlatformAccessPanel } from "./PlatformAccessPanel";
 import { PlatformMonitorPanel } from "./PlatformMonitorPanel";
+import { PlatformEgressFields } from "./PlatformEgressFields";
 
 type PlatformDetailTab = "monitor" | "access" | "config" | "ops";
 
@@ -342,6 +344,16 @@ export function PlatformDetailPage() {
                 </div>
 
                 <form className="form-grid platform-config-form" onSubmit={onEditSubmit}>
+                  {platform.id !== ZERO_UUID && <PlatformEgressFields form={editForm} prefix="detail-egress" />}
+                  {platform.egress_exclusion_counts && (
+                    <p className="muted">{t("出口未入池：待查 {{pending}} · 已过期 {{expired}} · 数据不足 {{missing}} · 未达条件 {{policy}} · 待通过复测 {{verification}}", {
+                      pending: platform.egress_exclusion_counts.pending ?? 0,
+                      expired: platform.egress_exclusion_counts.expired ?? 0,
+                      missing: platform.egress_exclusion_counts.missing_data ?? 0,
+                      policy: platform.egress_exclusion_counts.policy ?? 0,
+                      verification: platform.egress_exclusion_counts.verification ?? 0,
+                    })}</p>
+                  )}
                   <div className="field-group">
                     <label className="field-label" htmlFor="detail-edit-name">
                       {t("名称")}
@@ -384,13 +396,16 @@ export function PlatformDetailPage() {
                     <label className="field-label" htmlFor="detail-edit-policy">
                       {t("节点分配策略")}
                     </label>
-                    <Select id="detail-edit-policy" {...editForm.register("allocation_policy")}>
+                    <Select id="detail-edit-policy" aria-describedby="detail-edit-policy-hint" {...editForm.register("allocation_policy")}>
                       {allocationPolicies.map((item) => (
                         <option key={item} value={item}>
                           {t(allocationPolicyLabel[item])}
                         </option>
                       ))}
                     </Select>
+                    <p id="detail-edit-policy-hint" className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+                      {t(allocationPolicyHint[editForm.watch("allocation_policy")])}
+                    </p>
                   </div>
 
                   <div className="field-group">

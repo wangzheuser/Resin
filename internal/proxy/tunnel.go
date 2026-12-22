@@ -31,6 +31,7 @@ type tunnelDeps struct {
 }
 
 type preparedTunnel struct {
+	use          *routing.RouteUse
 	upstreamConn net.Conn
 	recordResult func(bool, string, bool)
 }
@@ -136,6 +137,9 @@ func prepareConnectTunnel(
 	ctx, cancel := netutil.ApplyDialDeadline(ctx)
 	defer cancel()
 	if deps.bypass != nil && deps.bypass.ShouldBypass(target) {
+		if deps.router.RequiresClassifiedEgress(platformName) {
+			return tunnelPrepareResult{proxyErr: ErrEgressBypassConflict}
+		}
 		return prepareDirectConnectTunnel(ctx, deps, target)
 	}
 
@@ -201,6 +205,7 @@ func prepareConnectTunnel(
 			attemptCancel()
 		}
 		if err != nil {
+			routed.Use.Release()
 			if rawConn != nil {
 				_ = rawConn.Close()
 			}
@@ -288,6 +293,7 @@ func prepareConnectTunnel(
 			route: routed.Route,
 			session: &preparedTunnel{
 				upstreamConn: upstreamConn,
+				use:          routed.Use,
 				recordResult: recordResult,
 			},
 		}

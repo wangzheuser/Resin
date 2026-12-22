@@ -17,10 +17,11 @@ import { useToast } from "../../hooks/useToast";
 import { useI18n } from "../../i18n";
 import { formatApiErrorMessage } from "../../lib/error-message";
 import { formatGoDuration, formatRelativeTime } from "../../lib/time";
-import { createPlatform, listPlatforms } from "./api";
+import { createPlatform, egressIntelConfigQuery, listPlatforms } from "./api";
 import {
   allocationPolicies,
   allocationPolicyLabel,
+  allocationPolicyHint,
   emptyAccountBehaviorLabel,
   emptyAccountBehaviors,
   missActionLabel,
@@ -34,6 +35,7 @@ import {
   type PlatformFormValues,
 } from "./formModel";
 import type { Platform } from "./types";
+import { PlatformEgressFields } from "./PlatformEgressFields";
 
 const ZERO_UUID = "00000000-0000-0000-0000-000000000000";
 const EMPTY_PLATFORMS: Platform[] = [];
@@ -70,6 +72,7 @@ export function PlatformPage() {
   });
 
   const platforms = platformsQuery.data?.items ?? EMPTY_PLATFORMS;
+  const { data: egressIntelConfig } = useQuery(egressIntelConfigQuery);
 
   const totalPlatforms = platformsQuery.data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalPlatforms / pageSize));
@@ -99,6 +102,17 @@ export function PlatformPage() {
     await createMutation.mutateAsync(toPlatformCreateInput(values));
   });
 
+  const openPreset = (name: "ResidentialCandidate" | "PublicLists" | "LowRisk") => {
+    createForm.reset({
+      ...defaultPlatformFormValues,
+      name,
+      residential_candidate: name === "ResidentialCandidate",
+      public_lists_clear: name === "PublicLists",
+      max_risk_score: name === "LowRisk" ? "75" : "",
+    });
+    setCreateModalOpen(true);
+  };
+
   const changePageSize = (next: number) => {
     setPageSize(next);
     setPage(0);
@@ -121,7 +135,7 @@ export function PlatformPage() {
             <h3>{t("平台列表")}</h3>
             <p>{t("共 {{count}} 个平台", { count: totalPlatforms })}</p>
           </div>
-          <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", alignItems: "center" }}>
             <label className="search-box" htmlFor="platform-search" style={{ maxWidth: 200, margin: 0, gap: 6 }}>
               <Search size={16} />
               <Input
@@ -138,11 +152,14 @@ export function PlatformPage() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => setCreateModalOpen(true)}
+              onClick={() => { createForm.reset(); setCreateModalOpen(true); }}
             >
               <Plus size={16} />
               {t("新建")}
             </Button>
+            <Button variant="secondary" size="sm" onClick={() => openPreset("ResidentialCandidate")}>{t("家宽候选预设")}</Button>
+            <Button variant="secondary" size="sm" onClick={() => openPreset("PublicLists")}>{t("本地低风险初筛")}</Button>
+            <Button variant="secondary" size="sm" onClick={() => openPreset("LowRisk")}>{t("IPQS 评分预设")}</Button>
             <Button
               variant="secondary"
               size="sm"
@@ -178,6 +195,13 @@ export function PlatformPage() {
             const regionCount = platform.region_filters.length;
             const regexCount = platform.regex_filters.length;
             const stickyTTL = formatGoDuration(platform.sticky_ttl, t("默认"));
+            const filter = platform.egress_filter;
+            const usesIPQS = filter?.residential_only || filter?.max_risk_score != null;
+            const hasEgressFilter = usesIPQS || filter?.residential_candidate || filter?.public_lists_clear;
+            const excluded = platform.egress_exclusion_counts;
+            const missing = excluded?.missing_data ?? 0;
+            const expired = excluded?.expired ?? 0;
+            const pending = excluded?.pending ?? 0;
 
             return (
               <button
@@ -205,11 +229,24 @@ export function PlatformPage() {
                     <span>{t("租约时长")}</span>
                     <strong>{stickyTTL}</strong>
                   </span>
+                  {filter?.public_lists_clear && <span className="platform-fact">{t("本地低风险初筛")}</span>}
+                  {filter?.residential_candidate && <span className="platform-fact">{t("家宽候选（公开数据）")}</span>}
+                  {filter?.max_risk_score != null && <span className="platform-fact">{t("IPQS 评分筛选")}</span>}
+                  {filter?.residential_only && <span className="platform-fact">{t("IPQS 家宽筛选")}</span>}
                 </div>
                 <div className="platform-tile-foot">
                   <span className="platform-tile-meta">
                     {t("{{count}} 个可用节点", { count: platform.routable_node_count })}
                   </span>
+                  {hasEgressFilter && (
+                    <span className="platform-tile-meta">{t("{{count}} 个可用出口", { count: platform.routable_egress_count })}</span>
+                  )}
+                  {usesIPQS && egressIntelConfig?.egress_intel_configured === false && (
+                    <span className="platform-tile-meta">{t("未配置 IPQS 密钥")}</span>
+                  )}
+                  {missing > 0 && <span className="platform-tile-meta">{t("{{count}} 个出口缺少判定数据", { count: missing })}</span>}
+                  {expired > 0 && <span className="platform-tile-meta">{t("{{count}} 个出口判定已过期", { count: expired })}</span>}
+                  {pending > 0 && <span className="platform-tile-meta">{t("{{count}} 个出口待查询", { count: pending })}</span>}
                   <span className="platform-tile-meta platform-tile-updated">
                     {t("配置更新于 {{time}}", { time: formatRelativeTime(platform.updated_at) })}
                   </span>
@@ -241,6 +278,7 @@ export function PlatformPage() {
             </div>
 
             <form className="form-grid" onSubmit={onCreateSubmit}>
+              <PlatformEgressFields form={createForm} prefix="create-egress" />
               <div className="field-group">
                 <label className="field-label" htmlFor="create-name">
                   {t("名称")}
@@ -278,13 +316,16 @@ export function PlatformPage() {
                 <label className="field-label" htmlFor="create-policy">
                   {t("节点分配策略")}
                 </label>
-                <Select id="create-policy" {...createForm.register("allocation_policy")}>
+                <Select id="create-policy" aria-describedby="create-policy-hint" {...createForm.register("allocation_policy")}>
                   {allocationPolicies.map((item) => (
                     <option key={item} value={item}>
                       {t(allocationPolicyLabel[item])}
                     </option>
                   ))}
                 </Select>
+                <p id="create-policy-hint" className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+                  {t(allocationPolicyHint[createForm.watch("allocation_policy")])}
+                </p>
               </div>
 
               <div className="field-group">

@@ -145,11 +145,6 @@ func (m *ProxySessionManager) Create(req ProxySessionCreateRequest) (ProxySessio
 		return ProxySessionInfo{}, fmt.Errorf("ttl must be positive")
 	}
 
-	nodeHash, egressIP, err := m.nextNode(plat)
-	if err != nil {
-		return ProxySessionInfo{}, err
-	}
-
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -165,19 +160,39 @@ func (m *ProxySessionManager) Create(req ProxySessionCreateRequest) (ProxySessio
 	id := uuid.NewString()
 	now := time.Now().UTC()
 	expiresAt := now.Add(ttl)
-	lease := model.Lease{
-		PlatformID:     plat.ID,
-		Account:        account,
-		NodeHash:       nodeHash.Hex(),
-		EgressIP:       egressIP.String(),
-		CreatedAtNs:    now.UnixNano(),
-		ExpiryNs:       expiresAt.UnixNano(),
-		LastAccessedNs: now.UnixNano(),
+	var nodeHash node.Hash
+	var egressIP netip.Addr
+	if plat.AllocationPolicy.ByIP() {
+		result, err := m.cfg.Router.CreateSessionLease(plat.Name, account, ttl)
+		if err != nil {
+			return ProxySessionInfo{}, ErrProxySessionNoAvailableNodes
+		}
+		nodeHash, egressIP = result.NodeHash, result.EgressIP
+		if lease := m.cfg.Router.ReadLease(model.LeaseKey{PlatformID: plat.ID, Account: account}); lease != nil {
+			expiresAt = time.Unix(0, lease.ExpiryNs).UTC()
+		} else {
+			m.cfg.Router.DeleteLease(result.PlatformID, account)
+			return ProxySessionInfo{}, ErrProxySessionNoAvailableNodes
+		}
+	} else {
+		var err error
+		nodeHash, egressIP, err = m.nextNode(plat)
+		if err != nil {
+			return ProxySessionInfo{}, err
+		}
+		lease := model.Lease{
+			PlatformID:     plat.ID,
+			Account:        account,
+			NodeHash:       nodeHash.Hex(),
+			EgressIP:       egressIP.String(),
+			CreatedAtNs:    now.UnixNano(),
+			ExpiryNs:       expiresAt.UnixNano(),
+			LastAccessedNs: now.UnixNano(),
+		}
+		if err := m.cfg.Router.UpsertLease(lease); err != nil {
+			return ProxySessionInfo{}, fmt.Errorf("upsert proxy session lease: %w", err)
+		}
 	}
-	if err := m.cfg.Router.UpsertLease(lease); err != nil {
-		return ProxySessionInfo{}, fmt.Errorf("upsert proxy session lease: %w", err)
-	}
-
 	listener, port, err := m.listenRandomPort()
 	if err != nil {
 		m.cfg.Router.DeleteLease(plat.ID, account)
@@ -238,7 +253,7 @@ func (m *ProxySessionManager) Create(req ProxySessionCreateRequest) (ProxySessio
 		return ProxySessionInfo{}, ErrProxySessionLimitExceeded
 	}
 	// 在发布 session 前启动 TTL 回调；回调会等待当前锁释放，避免发布与清理之间出现空窗。
-	sess.timer = time.AfterFunc(ttl, func() {
+	sess.timer = time.AfterFunc(time.Until(expiresAt), func() {
 		if err := m.Release(info.PlatformName, info.ID); err != nil && !errors.Is(err, ErrProxySessionNotFound) {
 			log.Printf("[proxy-session] ttl release %s: %v", info.ID, err)
 		}
@@ -342,7 +357,7 @@ func (m *ProxySessionManager) routableCandidates(plat *platform.Platform) []prox
 			return true
 		}
 		ip := entry.GetEgressIP()
-		if !ip.IsValid() {
+		if !ip.IsValid() || !plat.AllowsEgress(entry, ip) {
 			return true
 		}
 		candidates = append(candidates, proxySessionCandidate{hash: h, egressIP: ip})

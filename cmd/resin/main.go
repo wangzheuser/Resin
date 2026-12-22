@@ -496,6 +496,7 @@ func bootstrapTopology(
 		if err != nil {
 			return err
 		}
+		plat.EgressIntel = pool.EgressIntel
 		pool.RegisterPlatform(plat)
 	}
 	log.Printf("Loaded %d platforms from state.db", len(dbPlats))
@@ -768,7 +769,17 @@ func (a *runtimeStatsAdapter) RoutableNodeCount(platformID string) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	return plat.View().Size(), true
+	if !plat.EgressFilter.Active() {
+		return plat.View().Size(), true
+	}
+	count := 0
+	plat.View().Range(func(hash node.Hash) bool {
+		if entry, ok := a.pool.GetEntry(hash); ok && plat.AllowsEgress(entry, entry.GetEgressIP()) {
+			count++
+		}
+		return true
+	})
+	return count, true
 }
 
 func (a *runtimeStatsAdapter) PlatformEgressIPCount(platformID string) (int, bool) {
@@ -780,7 +791,7 @@ func (a *runtimeStatsAdapter) PlatformEgressIPCount(platformID string) (int, boo
 	plat.View().Range(func(h node.Hash) bool {
 		entry, ok := a.pool.GetEntry(h)
 		if ok {
-			if ip := entry.GetEgressIP(); ip.IsValid() {
+			if ip := entry.GetEgressIP(); ip.IsValid() && plat.AllowsEgress(entry, ip) {
 				seen[ip] = struct{}{}
 			}
 		}
@@ -969,7 +980,7 @@ func restoreBootstrapNodeDynamics(
 		entry.LastEgressUpdateAttempt.Store(nd.LastEgressUpdateAttemptNs)
 		if nd.EgressIP != "" {
 			if ip, err := netip.ParseAddr(nd.EgressIP); err == nil {
-				entry.SetEgressIP(ip)
+				entry.SetEgressIP(ip.Unmap())
 			}
 		}
 		entry.SetEgressRegion(nd.EgressRegion)

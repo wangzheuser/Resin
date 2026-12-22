@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Resinat/Resin/internal/config"
+	"github.com/Resinat/Resin/internal/egressintel"
 	"github.com/Resinat/Resin/internal/metrics"
 	"github.com/Resinat/Resin/internal/requestlog"
 	"github.com/Resinat/Resin/internal/service"
@@ -124,6 +125,13 @@ func NewServerWithAddress(
 
 		// GeoIP.
 		authed.Handle("GET /api/v1/geoip/status", HandleGeoIPStatus(cp))
+		authed.HandleFunc("GET /api/v1/egress-intel/sources", func(w http.ResponseWriter, r *http.Request) {
+			var sources []egressintel.PublicSourceStatus
+			if cp.PublicEgress != nil {
+				sources = cp.PublicEgress.Status()
+			}
+			WriteJSON(w, http.StatusOK, sources)
+		})
 		authed.Handle("GET /api/v1/geoip/lookup", HandleGeoIPLookup(cp))
 		authed.Handle("POST /api/v1/geoip/lookup", HandleGeoIPLookupPost(cp))
 		authed.Handle("POST /api/v1/geoip/actions/update-now", HandleGeoIPUpdate(cp))

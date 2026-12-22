@@ -1,7 +1,14 @@
+import { queryOptions } from "@tanstack/react-query";
 import { apiRequest } from "../../lib/api-client";
 import type { PageResponse, Platform, PlatformCreateInput, PlatformUpdateInput } from "./types";
 
 const basePath = "/api/v1/platforms";
+
+export const egressIntelConfigQuery = queryOptions({
+  queryKey: ["egress-intel-configured"],
+  queryFn: () => apiRequest<{ egress_intel_configured: boolean }>("/api/v1/system/config/env"),
+  staleTime: 60_000,
+});
 
 type ApiPlatform = Omit<Platform, "regex_filters" | "region_filters"> & {
   regex_filters?: string[] | null;

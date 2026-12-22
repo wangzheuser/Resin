@@ -1064,6 +1064,23 @@ func (m *ProbeManager) performEgressProbe(hash node.Hash) (netip.Addr, egressPro
 	return m.performEgressProbeContext(m.probeContext(), hash)
 }
 
+func ObserveEgress(ctx context.Context, entry *node.NodeEntry, timeout time.Duration) (netip.Addr, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	out := entry.Outbound.Load()
+	if out == nil {
+		return netip.Addr{}, fmt.Errorf("node outbound not ready")
+	}
+	body, _, err := netutil.HTTPGetViaOutbound(ctx, *out, egressTraceURL, netutil.OutboundHTTPOptions{
+		RequireStatusOK: true, MaxResponseBytes: 8192,
+	})
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	ip, _, err := ParseCloudflareTrace(body)
+	return ip, err
+}
+
 func (m *ProbeManager) performEgressProbeContext(ctx context.Context, hash node.Hash) (netip.Addr, egressProbeErrorStage, error) {
 	if err := ctx.Err(); err != nil {
 		return netip.Addr{}, egressProbeFetchError, err

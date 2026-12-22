@@ -42,7 +42,9 @@ func (s *ControlPlaneService) ListNodes(filters NodeFilters) ([]NodeSummary, err
 		}
 		platformView = make(map[node.Hash]struct{}, plat.View().Size())
 		plat.View().Range(func(h node.Hash) bool {
-			platformView[h] = struct{}{}
+			if entry, ok := s.Pool.GetEntry(h); ok && plat.AllowsEgress(entry, entry.GetEgressIP()) {
+				platformView[h] = struct{}{}
+			}
 			return true
 		})
 	}

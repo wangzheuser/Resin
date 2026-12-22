@@ -23,6 +23,11 @@ import (
 )
 
 func TestBootstrapRestart_RecoversTopologyAndStickyLease(t *testing.T) {
+	for _, policy := range []string{"BALANCED", "PREFER_LOW_LATENCY", "PREFER_IDLE_IP", "PREFER_UNUSED_IP", "ROUND_ROBIN_IP", "RANDOM_IP", "LEAST_CONNECTIONS"} {
+		t.Run(policy, func(t *testing.T) { testRestartWithAllocation(t, policy) })
+	}
+}
+func testRestartWithAllocation(t *testing.T, policy string) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
 	cacheDir := filepath.Join(root, "cache")
@@ -73,7 +78,7 @@ func TestBootstrapRestart_RecoversTopologyAndStickyLease(t *testing.T) {
 		RegexFilters:           []string{},
 		RegionFilters:          []string{},
 		ReverseProxyMissAction: "TREAT_AS_EMPTY",
-		AllocationPolicy:       "BALANCED",
+		AllocationPolicy:       policy,
 		UpdatedAtNs:            now,
 	}); err != nil {
 		t.Fatalf("UpsertPlatform: %v", err)
@@ -264,6 +269,9 @@ func TestBootstrapRestart_RecoversTopologyAndStickyLease(t *testing.T) {
 	}
 
 	plat2, _ := pool2.GetPlatform(platformID)
+	if string(plat2.AllocationPolicy) != policy || router2.SnapshotIPLoad(platformID)[egressIP] != 1 {
+		t.Fatal("allocation policy or sticky load lost on restart")
+	}
 	if !plat2.View().Contains(hash) {
 		t.Fatal("node should be routable after restart rebuild")
 	}

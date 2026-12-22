@@ -950,3 +950,32 @@ func TestEphemeralCleaner_SkipsRecentCircuitBreak(t *testing.T) {
 		t.Fatal("recently circuit-broken node should not be evicted yet")
 	}
 }
+
+func TestAllocationDirtyDuringPlatformPublication(t *testing.T) {
+	subMgr := NewSubscriptionManager()
+	sub := subscription.NewSubscription("s1", "Provider", "url", true, false)
+	subMgr.Register(sub)
+	pool := newTestPool(subMgr)
+	plat := platform.NewPlatform("p", "test", nil, nil)
+	plat.AllocationPolicy = platform.AllocationPolicyRoundRobinIP
+	done := pool.trackBuild(plat)
+	defer done()
+	pool.RebuildPlatform(plat)
+	// Place a change precisely between the pool scan and the map swap.
+	raw := json.RawMessage(`{"type":"ss","server":"192.0.2.1"}`)
+	h := node.HashFromRawOptions(raw)
+	sub.ManagedNodes().StoreNode(h, subscription.ManagedNode{Tags: []string{"test"}})
+	pool.AddNodeFromSub(h, raw, sub.ID)
+	e, _ := pool.GetEntry(h)
+	ip := netip.MustParseAddr("192.0.2.9")
+	e.SetEgressIP(ip)
+	e.LatencyTable.LoadEntry("example.com", node.DomainLatencyStats{Ewma: time.Millisecond, LastUpdated: time.Now()})
+	out := testutil.NewNoopOutbound()
+	e.Outbound.Store(&out)
+	pool.RecordResult(h, true)
+	pool.NotifyNodeDirty(h)
+	pool.RegisterPlatform(plat)
+	if !plat.View().Contains(h) || len(plat.EgressIndex().Members(ip)) != 1 {
+		t.Fatal("dirty notification lost before publication")
+	}
+}

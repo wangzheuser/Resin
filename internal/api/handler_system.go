@@ -11,6 +11,7 @@ import (
 )
 
 type systemEnvConfigResponse struct {
+	EgressIntelConfigured                           bool            `json:"egress_intel_configured"`
 	SubscriptionProxyConfigured                     bool            `json:"subscription_proxy_configured"`
 	SubscriptionProxyAddress                        string          `json:"subscription_proxy_address"`
 	CacheDir                                        string          `json:"cache_dir"`
@@ -126,6 +127,7 @@ func systemEnvConfigSnapshot(envCfg *config.EnvConfig, requestLogServices ...*re
 		requestLogService = requestLogServices[0]
 	}
 	return &systemEnvConfigResponse{
+		EgressIntelConfigured:       envCfg.IPQSAPIKey != "",
 		SubscriptionProxyConfigured: envCfg.SubscriptionProxyURL != "",
 		SubscriptionProxyAddress: func() string {
 			if envCfg.SubscriptionProxyURL == "" {

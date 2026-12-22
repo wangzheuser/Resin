@@ -27,6 +27,7 @@ const (
 	stateVersionAddPassiveCircuitBreakerDisabled = 6
 	stateVersionAddSubscriptionRelayPlatform     = 7
 	stateVersionAddSubscriptionDownload          = 8
+	stateVersionAddPlatformEgressFilter          = 9
 	stateLegacyBaselineVersion                   = stateVersionAddFixedAccountHeader
 
 	stateBaseSchemaMigration = stateMigrationsPath + "/000001_state_base.up.sql"

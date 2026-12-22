@@ -19,10 +19,12 @@ import (
 	"github.com/Resinat/Resin/internal/api"
 	"github.com/Resinat/Resin/internal/buildinfo"
 	"github.com/Resinat/Resin/internal/config"
+	"github.com/Resinat/Resin/internal/egressintel"
 	"github.com/Resinat/Resin/internal/geoip"
 	"github.com/Resinat/Resin/internal/metrics"
 	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/probe"
 	"github.com/Resinat/Resin/internal/proxy"
 	"github.com/Resinat/Resin/internal/requestlog"
 	"github.com/Resinat/Resin/internal/routing"
@@ -36,6 +38,7 @@ type resinApp struct {
 	runtimeCfg     *atomic.Pointer[config.RuntimeConfig]
 	accountMatcher *proxy.AccountMatcherRuntime
 	geoSvc         *geoip.Service
+	egressIntel    *egressintel.Service
 	topoRuntime    *topologyRuntime
 	flushWorker    *state.CacheFlushWorker
 	metricsDB      *metrics.MetricsRepo
@@ -106,6 +109,15 @@ func newResinApp(envCfg *config.EnvConfig, engine *state.StateEngine) (*resinApp
 		return nil, err
 	}
 	app.wireRetryDownloader(retryDL)
+	app.egressIntel, err = egressintel.New(engine.CacheRepo, envCfg.IPQSAPIKey, envCfg.EgressIntelDailyLimit, envCfg.EgressIntelTTL)
+	if err != nil {
+		log.Printf("Egress intelligence cache unavailable: %v", err)
+	}
+	if app.egressIntel == nil {
+		app.egressIntel = &egressintel.Service{}
+	}
+	app.egressIntel.Public = egressintel.NewPublicData(envCfg.CacheDir, retryDL)
+	app.topoRuntime.pool.SetEgressIntelLookup(app.egressIntel.Lookup)
 
 	if err := app.bootstrapFromPersistence(engine); err != nil {
 		return nil, err
@@ -394,6 +406,11 @@ func (a *resinApp) startBackgroundServices() {
 
 	a.topoRuntime.probeMgr.Start()
 	log.Println("Probe manager started (batch 2)")
+	if a.egressIntel != nil {
+		a.egressIntel.Start(a.topoRuntime.pool, func(ctx context.Context, entry *node.NodeEntry) (netip.Addr, error) {
+			return probe.ObserveEgress(ctx, entry, a.envCfg.ProbeTimeout)
+		}, a.topoRuntime.probeMgr.TriggerImmediateEgressProbe)
+	}
 
 	a.requestlogSvc.Start()
 	log.Println("Request log service started (batch 2)")
@@ -429,6 +446,9 @@ func (a *resinApp) buildNetworkServers(engine *state.StateEngine) error {
 		ProbeMgr:       a.topoRuntime.probeMgr,
 		GeoIP:          a.geoSvc,
 		MatcherRuntime: a.accountMatcher,
+	}
+	if a.egressIntel != nil && a.egressIntel.Public != nil {
+		cpService.PublicEgress = a.egressIntel.Public
 	}
 
 	apiSrv := api.NewServerWithAddress(
@@ -629,6 +649,9 @@ func (a *resinApp) shutdown(ctx context.Context) {
 	a.topoRuntime.scheduler.Stop()
 	log.Println("Subscription scheduler stopped")
 
+	if a.egressIntel != nil {
+		a.egressIntel.Stop()
+	}
 	a.topoRuntime.probeMgr.Stop()
 	log.Println("Probe manager stopped")
 

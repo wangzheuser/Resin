@@ -612,3 +612,17 @@ func assertContains(t *testing.T, s, substr string) {
 		t.Errorf("expected %q to contain %q", s, substr)
 	}
 }
+
+func TestAllocationPolicyEnv(t *testing.T) {
+	for _, policy := range []string{"PREFER_UNUSED_IP", "RANDOM_IP", "ROUND_ROBIN_IP", "LEAST_CONNECTIONS"} {
+		t.Run(policy, func(t *testing.T) {
+			env := requiredEnvs()
+			env["RESIN_DEFAULT_PLATFORM_ALLOCATION_POLICY"] = policy
+			setEnvs(t, env)
+			cfg, err := LoadEnvConfig()
+			if err != nil || cfg.DefaultPlatformAllocationPolicy != policy {
+				t.Fatal(policy, err)
+			}
+		})
+	}
+}

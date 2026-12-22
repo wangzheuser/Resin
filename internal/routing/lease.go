@@ -2,11 +2,13 @@ package routing
 
 import (
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/platform"
+	"github.com/puzpuzpuz/xsync/v4"
 )
 
 // Lease represents a sticky routing lease.
@@ -28,6 +30,16 @@ type LeaseTable struct {
 
 // IPLoadStats tracks the number of active leases per egress IP.
 type IPLoadStats struct {
+	// Serializes rank changes with the commit of a new assignment, never network I/O.
+	selectMu sync.Mutex
+	mu       sync.Mutex
+	active   map[netip.Addr]int64
+	index    *platform.EgressIndex
+	policy   platform.AllocationPolicy
+	last     netip.Addr
+	revision uint64
+	total    int
+
 	counts *xsync.Map[netip.Addr, *atomic.Int64]
 }
 
@@ -42,6 +54,7 @@ func NewLeaseTable(stats *IPLoadStats) *LeaseTable {
 // NewIPLoadStats creates a new IP load stats tracker.
 func NewIPLoadStats() *IPLoadStats {
 	return &IPLoadStats{
+		active: make(map[netip.Addr]int64),
 		counts: xsync.NewMap[netip.Addr, *atomic.Int64](),
 	}
 }
@@ -60,10 +73,7 @@ func (t *LeaseTable) Range(fn func(account string, lease Lease) bool) {
 // If a lease explicitly exists (e.g. race), it is overwritten (and counts adjusted).
 func (t *LeaseTable) CreateLease(account string, lease Lease) {
 	t.leases.Compute(account, func(oldVal Lease, loaded bool) (Lease, xsync.ComputeOp) {
-		if loaded {
-			t.stats.Dec(oldVal.EgressIP)
-		}
-		t.stats.Inc(lease.EgressIP)
+		t.stats.replace(oldVal.EgressIP, lease.EgressIP)
 		return lease, xsync.UpdateOp
 	})
 }
@@ -90,26 +100,61 @@ func (t *LeaseTable) Size() int {
 	return t.leases.Size()
 }
 
-// Inc increments the lease count for an IP.
-func (s *IPLoadStats) Inc(ip netip.Addr) {
-	if !ip.IsValid() {
+func (s *IPLoadStats) Inc(ip netip.Addr) { s.replace(netip.Addr{}, ip) }
+func (s *IPLoadStats) Dec(ip netip.Addr) { s.replace(ip, netip.Addr{}) }
+
+func (s *IPLoadStats) replace(old, next netip.Addr) {
+	if old == next {
 		return
 	}
-	ctr, _ := s.counts.LoadOrStore(ip, new(atomic.Int64))
-	ctr.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old.IsValid() {
+		s.leaseDelta(old, -1)
+	}
+	if next.IsValid() {
+		s.leaseDelta(next, 1)
+	}
 }
 
-// Dec decrements the lease count for an IP.
-func (s *IPLoadStats) Dec(ip netip.Addr) {
-	if !ip.IsValid() {
-		return
+func (s *IPLoadStats) leaseDelta(ip netip.Addr, delta int64) {
+	ctr, ok := s.counts.Load(ip)
+	if !ok {
+		if delta < 0 {
+			return
+		}
+		ctr = new(atomic.Int64)
+		s.counts.Store(ip, ctr)
 	}
-	if ctr, ok := s.counts.Load(ip); ok {
-		ctr.Add(-1)
-		// We don't remove zero counters to avoid race conditions with concurrent Inc.
-		// Since the set of egress IPs is bounded (by number of nodes), this leakage
-		// is acceptable and bounded.
+	s.total += int(delta)
+	n := ctr.Add(delta)
+	if n == 0 {
+		s.counts.Delete(ip)
 	}
+	if s.index != nil && s.policy == platform.AllocationPolicyPreferUnusedIP {
+		s.index.UpdateLoad(ip, n, false)
+		s.revision++
+	}
+}
+
+// An active proxy attempt is not a sticky lease or an idle transport socket.
+func (s *IPLoadStats) activeDelta(ip netip.Addr, delta int64) {
+	n := s.active[ip] + delta
+	if n == 0 {
+		delete(s.active, ip)
+	} else {
+		s.active[ip] = n
+	}
+	if s.index != nil && s.policy == platform.AllocationPolicyLeastConnections {
+		s.index.UpdateLoad(ip, n, false)
+		s.revision++
+	}
+}
+
+func (s *IPLoadStats) changeActive(ip netip.Addr, delta int64) {
+	s.mu.Lock()
+	s.activeDelta(ip, delta)
+	s.mu.Unlock()
 }
 
 // Get returns the current lease count for an IP.

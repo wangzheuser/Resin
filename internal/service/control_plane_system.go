@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Resinat/Resin/internal/config"
+	"github.com/Resinat/Resin/internal/egressintel"
 	"github.com/Resinat/Resin/internal/geoip"
 	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/probe"
@@ -57,6 +58,7 @@ type ControlPlaneService struct {
 	Scheduler      *topology.SubscriptionScheduler
 	Router         *routing.Router
 	GeoIP          *geoip.Service
+	PublicEgress   *egressintel.PublicData
 	ProbeMgr       *probe.ProbeManager
 	MatcherRuntime *proxy.AccountMatcherRuntime
 	RuntimeCfg     *atomic.Pointer[config.RuntimeConfig]
@@ -98,6 +100,7 @@ var runtimeConfigAllowedFields = map[string]bool{
 }
 
 var platformPatchAllowedFields = map[string]bool{
+	"egress_filter":                        true,
 	"name":                                 true,
 	"sticky_ttl":                           true,
 	"regex_filters":                        true,

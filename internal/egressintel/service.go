@@ -1,0 +1,282 @@
+package egressintel
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/netip"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/Resinat/Resin/internal/model"
+	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/platform"
+	"github.com/Resinat/Resin/internal/state"
+	"github.com/Resinat/Resin/internal/topology"
+)
+
+const (
+	scanInterval        = time.Minute
+	classificationBatch = 8
+	verificationBatch   = 8
+)
+
+type Service struct {
+	Public     *PublicData
+	repo       *state.CacheRepo
+	lookup     func(context.Context, netip.Addr) (model.EgressIntel, error)
+	limit      int
+	ttl        time.Duration
+	mu         sync.RWMutex
+	records    map[netip.Addr]model.EgressIntel
+	cancel     context.CancelFunc
+	done       chan struct{}
+	nextLookup time.Time
+	budgetDay  string
+}
+
+func New(repo *state.CacheRepo, key string, limit int, ttl time.Duration) (*Service, error) {
+	if key == "" {
+		return nil, nil
+	}
+	records, err := repo.LoadEgressIntel(time.Now().Add(-7 * 24 * time.Hour).Unix())
+	if err != nil {
+		return nil, err
+	}
+	return &Service{
+		repo: repo, lookup: newIPQSClient(key).lookup, limit: limit, ttl: ttl, records: records,
+	}, nil
+}
+
+func (s *Service) Lookup(ip netip.Addr) (model.EgressIntel, bool) {
+	s.mu.RLock()
+	result, ok := s.records[ip.Unmap()]
+	s.mu.RUnlock()
+	if s.Public != nil {
+		result.Public = s.Public.lookup(ip.Unmap())
+	}
+	return result, ok || result.Public != nil
+}
+
+func (s *Service) Start(pool *topology.GlobalNodePool, observe func(context.Context, *node.NodeEntry) (netip.Addr, error), resample func(node.Hash)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.done = make(chan struct{})
+	go func() {
+		defer close(s.done)
+		var updates sync.WaitGroup
+		if s.Public != nil {
+			updates.Go(func() { s.Public.run(ctx) })
+		}
+		defer updates.Wait()
+		ticker := time.NewTicker(scanInterval)
+		defer ticker.Stop()
+		for {
+			s.scan(ctx, pool, observe, resample)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
+func (s *Service) Stop() {
+	if s.cancel != nil {
+		s.cancel()
+		<-s.done
+	}
+}
+
+func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, observe func(context.Context, *node.NodeEntry) (netip.Addr, error), resample func(node.Hash)) {
+	now := time.Now()
+	day := now.UTC().Format(time.DateOnly)
+	if s.lookup != nil && day != s.budgetDay {
+		if err := s.repo.PruneEgressIntel(ctx, now.Add(-7*24*time.Hour).Unix(), day); err != nil {
+			log.Print("egress intelligence: cache pruning failed")
+			return
+		}
+		s.budgetDay = day
+	}
+	s.mu.Lock()
+	for ip, intel := range s.records {
+		if intel.ExpiresAt <= now.Add(-7*24*time.Hour).Unix() {
+			delete(s.records, ip)
+		}
+	}
+	s.mu.Unlock()
+
+	var restricted []*platform.Platform
+	pool.RangePlatforms(func(plat *platform.Platform) bool {
+		if plat.EgressFilter.Active() {
+			restricted = append(restricted, plat)
+		}
+		return true
+	})
+	ips := make(map[netip.Addr]struct{})
+	nodes := make([]*node.NodeEntry, 0)
+	subLookup := pool.MakeSubLookup()
+	pool.Range(func(_ node.Hash, entry *node.NodeEntry) bool {
+		ip := entry.GetEgressIP().Unmap()
+		if isPublicIP(ip) && entry.IsHealthy() && !entry.IsDisabledBySubscriptions(subLookup) {
+			ips[ip] = struct{}{}
+			if len(restricted) > 0 {
+				nodes = append(nodes, entry)
+			}
+		}
+		return true
+	})
+
+	if s.lookup != nil {
+		s.refreshIPQS(ctx, ips, restricted, now)
+	}
+
+	type candidate struct {
+		entry *node.NodeEntry
+		ip    netip.Addr
+		dueAt time.Time
+	}
+	var candidates []candidate
+	for _, entry := range nodes {
+		ip := entry.GetEgressIP().Unmap()
+		previous := entry.EgressVerification()
+		checkAfter := 5 * time.Minute
+		if previous.Stable {
+			checkAfter = platform.EgressVerificationTTL * 3 / 4
+		}
+		if now.Before(previous.CheckedAt.Add(checkAfter)) {
+			continue
+		}
+		intel, ok := s.Lookup(ip)
+		if !ok {
+			continue
+		}
+		for _, plat := range restricted {
+			if intel.Matches(plat.EgressFilter) && pool.MatchesPlatformLabels(plat, entry, subLookup) {
+				dueAt := previous.CheckedAt.Add(checkAfter)
+				if previous.CheckedAt.IsZero() {
+					dueAt = now
+				}
+				candidates = append(candidates, candidate{entry, ip, dueAt})
+				break
+			}
+		}
+	}
+	sort.SliceStable(candidates, func(left, right int) bool {
+		return candidates[left].dueAt.Before(candidates[right].dueAt)
+	})
+	if len(candidates) > 0 {
+		var workers sync.WaitGroup
+		jobs := make(chan candidate, verificationBatch)
+		for _, item := range candidates[:min(len(candidates), verificationBatch)] {
+			jobs <- item
+		}
+		close(jobs)
+		for range 2 {
+			workers.Go(func() {
+				for item := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					observed, err := observe(ctx, item.entry)
+					if err == nil && observed.Unmap() == item.ip {
+						observed, err = observe(ctx, item.entry)
+					}
+					if ctx.Err() == nil {
+						stable := err == nil && observed.Unmap() == item.ip
+						item.entry.RecordEgressVerification(item.ip, time.Now(), stable)
+						if err == nil && !stable && resample != nil {
+							resample(item.entry.Hash)
+						}
+					}
+				}
+			})
+		}
+		workers.Wait()
+	}
+	for _, plat := range restricted {
+		pool.RebuildPlatform(plat)
+	}
+}
+
+func (s *Service) refreshIPQS(ctx context.Context, ips map[netip.Addr]struct{}, restricted []*platform.Platform, now time.Time) {
+	due := make([]netip.Addr, 0)
+	refreshing := make(map[netip.Addr]bool)
+	for ip := range ips {
+		result, ok := s.records[ip]
+		if !ok || result.ExpiresAt <= now.Add(2*scanInterval).Unix() {
+			due = append(due, ip)
+			for _, plat := range restricted {
+				if ok && !plat.EgressFilter.UsesPublicData() && result.ExpiresAt > now.Unix() && result.Matches(plat.EgressFilter) {
+					refreshing[ip] = true
+					break
+				}
+			}
+		}
+	}
+	sort.Slice(due, func(left, right int) bool {
+		if refreshing[due[left]] != refreshing[due[right]] {
+			return refreshing[due[left]]
+		}
+		leftIntel := s.records[due[left]]
+		rightIntel := s.records[due[right]]
+		if leftIntel.CheckedAt != rightIntel.CheckedAt {
+			return leftIntel.CheckedAt < rightIntel.CheckedAt
+		}
+		return due[left].Compare(due[right]) < 0
+	})
+	for _, ip := range due[:min(len(due), classificationBatch)] {
+		if ctx.Err() != nil || time.Now().Before(s.nextLookup) || !s.refresh(ctx, ip, time.Now().UTC().Format(time.DateOnly)) {
+			break
+		}
+	}
+
+}
+
+func (s *Service) refresh(ctx context.Context, ip netip.Addr, day string) bool {
+	now := time.Now()
+	allowed, err := s.repo.TakeEgressIntelBudget(ctx, day, s.limit)
+	if err != nil {
+		log.Print("egress intelligence: failed to reserve lookup budget")
+		return false
+	}
+	if !allowed {
+		s.nextLookup = now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+		return false
+	}
+	intel, err := s.lookup(ctx, ip)
+	if err != nil {
+		var response providerError
+		s.nextLookup = now.Add(5 * time.Minute)
+		if errors.As(err, &response) {
+			if seconds, err := strconv.Atoi(response.retryAfter); err == nil && seconds > 300 {
+				s.nextLookup = now.Add(time.Duration(min(seconds, 86400)) * time.Second)
+			} else if date, err := time.Parse(time.RFC1123, response.retryAfter); err == nil && date.After(s.nextLookup) {
+				s.nextLookup = date
+			}
+		}
+		if ctx.Err() == nil {
+			log.Printf("egress intelligence: %v", err)
+		}
+		return false
+	}
+	intel.CheckedAt = now.Unix()
+	intel.ExpiresAt = now.Add(s.ttl).Unix()
+	if err := s.repo.SaveEgressIntel(ctx, ip, intel); err != nil {
+		log.Print("egress intelligence: failed to persist IP classification")
+		return false
+	}
+	s.mu.Lock()
+	s.records[ip] = intel
+	s.mu.Unlock()
+	return true
+}
+
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+func isPublicIP(ip netip.Addr) bool {
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !sharedAddressSpace.Contains(ip)
+}

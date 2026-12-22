@@ -362,9 +362,17 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	lifecycle.setAccount(account)
 
 	var route routing.RouteResult
+	var use *routing.RouteUse
+	defer func() { use.Release() }()
 	var hasRoute bool
 	var transport *http.Transport
 	if p.bypass != nil && p.bypass.ShouldBypass(r.Host) {
+		if p.router.RequiresClassifiedEgress(platName) {
+			lifecycle.setProxyError(ErrEgressBypassConflict)
+			lifecycle.setHTTPStatus(ErrEgressBypassConflict.HTTPCode)
+			writeProxyError(w, ErrEgressBypassConflict)
+			return
+		}
 		transport = p.directHTTPTransport()
 	} else {
 		routed, routeErr := resolveRoutedOutbound(p.router, p.pool, platName, account, r.Host)
@@ -374,6 +382,7 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			writeProxyError(w, routeErr)
 			return
 		}
+		use = routed.Use
 		route = routed.Route
 		hasRoute = true
 		lifecycle.setRouteResult(route)
@@ -450,10 +459,12 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			excludedEgressIPs[route.EgressIP] = struct{}{}
 			p.router.RecordRouteFailover(nil)
 			logRouteFailover("retry", initialRoute, routing.RouteResult{}, r.Host, summarizeUpstreamError(err).Kind)
+			use.Release()
 			next, nextErr := resolveRoutedOutboundExcluding(
 				p.router, p.pool, platName, account, r.Host, excludedEgressIPs,
 			)
 			if nextErr == nil {
+				use = next.Use
 				route = next.Route
 				transport = p.outboundHTTPTransport(next)
 				lifecycle.setRouteResult(route)
@@ -560,6 +571,7 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	defer prepare.session.use.Release()
 	// Hijack the client connection.
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {

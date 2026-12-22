@@ -28,24 +28,27 @@ func TestSubscriptionRefreshPersistenceAndMigrationRollback(t *testing.T) {
 	if err != nil || len(history) != 1 || history[0].StateJSON != row.StateJSON {
 		t.Fatal("history not restored", err)
 	}
-	for _, step := range []struct{ kind, path string }{
-		{"state", "migrations/state/000008_subscriptions_download.down.sql"},
-		{"cache", "migrations/cache/000003_subscription_refresh.down.sql"},
+	for _, step := range []struct {
+		kind, path string
+		version    int
+	}{
+		{"state", "migrations/state/000009_platform_egress_filter.down.sql", 8},
+		{"cache", "migrations/cache/000004_egress_intel.down.sql", 3},
+		{"state", "migrations/state/000008_subscriptions_download.down.sql", 7},
+		{"cache", "migrations/cache/000003_subscription_refresh.down.sql", 2},
 	} {
 		data, err := migrationsFS.ReadFile(step.path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		db := repo.db
-		version := 7
 		if step.kind == "cache" {
 			db = cache.db
-			version = 2
 		}
 		if _, err := db.Exec(string(data)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec("UPDATE schema_migrations SET version=?,dirty=0", version); err != nil {
+		if _, err := db.Exec("UPDATE schema_migrations SET version=?,dirty=0", step.version); err != nil {
 			t.Fatal(err)
 		}
 	}

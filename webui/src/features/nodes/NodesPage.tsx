@@ -938,6 +938,37 @@ export function NodesPage() {
                   </div>
                 </div>
 
+                {detailNode.egress_ip && (
+                  <div className="platform-drawer-meta">
+                    <h4>{t("出口 IP 分类")}</h4>
+                    {detailNode.egress_intel?.public && (() => {
+                      const evidence = detailNode.egress_intel.public;
+                      return (
+                        <>
+                          <p>OpenASN · {evidence.network === "residential_isp" ? t("家宽候选（公开数据）") : t(evidence.network || "未知")}{evidence.asn ? ` · AS${evidence.asn}` : ""}</p>
+                          {evidence.network_build ? <p>{t("数据版本")} · {formatDateTime(new Date(evidence.network_build * 1000).toISOString())}</p> : null}
+                          <p>{t("公开名单")} · {evidence.hits?.length ? evidence.hits.join(" · ") : (evidence.lists_until ?? 0) > Date.now() / 1000 ? t("未命中") : t("未知")}</p>
+                        </>
+                      );
+                    })()}
+                    {detailNode.egress_intel && detailNode.egress_intel.checked_at > 0 ? (
+                      <>
+                        <p>{t("网络类型")} · {t(detailNode.egress_intel.network_type || "未知")}</p>
+                        <p>{t("IP 信誉分")} · {detailNode.egress_intel.risk_score ?? t("未知")}</p>
+                        <p>{t("风险标记")} · {([
+                          ["Proxy", detailNode.egress_intel.proxy], ["VPN", detailNode.egress_intel.vpn],
+                          ["Tor", detailNode.egress_intel.tor], [t("近期滥用"), detailNode.egress_intel.recent_abuse],
+                        ] as const).map(([name, value]) => `${name} ${t(value == null ? "未知" : value ? "命中" : "未命中")}`).join(" · ")}</p>
+                        <p>{t("分类时间")} · {formatDateTime(new Date(detailNode.egress_intel.checked_at * 1000).toISOString())}</p>
+                      </>
+                    ) : !detailNode.egress_intel?.public ? <p>{t("待判定")}</p> : null}
+                    <p>{t("出口复测")} · {t({
+                      stable: "两次采样一致", unverified: "采样失败或出口不一致",
+                      expired: "已过期", pending: "待复测",
+                    }[detailNode.egress_verification ?? "pending"])}</p>
+                  </div>
+                )}
+
                 {detailNode.last_error ? (
                   <div className="callout callout-error">{t("最近错误：{{message}}", { message: detailNode.last_error })}</div>
                 ) : null}

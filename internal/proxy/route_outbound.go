@@ -10,6 +10,7 @@ import (
 
 type routedOutbound struct {
 	Route    routing.RouteResult
+	Use      *routing.RouteUse
 	Outbound adapter.Outbound
 }
 
@@ -22,31 +23,22 @@ func resolveRoutedOutboundExcluding(
 	target string,
 	excludedEgressIPs map[netip.Addr]struct{},
 ) (routedOutbound, *ProxyError) {
-	var result routing.RouteResult
-	var err error
-	if len(excludedEgressIPs) == 0 {
-		result, err = router.RouteRequest(platformName, account, target)
-	} else {
-		result, err = router.RouteRequestExcluding(
-			platformName,
-			account,
-			target,
-			excludedEgressIPs,
-		)
-	}
+	result, use, err := router.AcquireRoute(platformName, account, target, excludedEgressIPs)
 	if err != nil {
 		return routedOutbound{}, mapRouteError(err)
 	}
 
 	entry, ok := pool.GetEntry(result.NodeHash)
 	if !ok {
+		use.Release()
 		return routedOutbound{}, ErrNoAvailableNodes
 	}
 	obPtr := entry.Outbound.Load()
 	if obPtr == nil {
+		use.Release()
 		return routedOutbound{}, ErrNoAvailableNodes
 	}
-	return routedOutbound{Route: result, Outbound: *obPtr}, nil
+	return routedOutbound{Route: result, Use: use, Outbound: *obPtr}, nil
 }
 
 func resolveRoutedOutbound(
