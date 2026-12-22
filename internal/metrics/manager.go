@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,8 +47,14 @@ type ManagerConfig struct {
 // It owns the Collector, BucketAggregator, RealtimeRing, and MetricsRepo.
 // Background tickers drive realtime sampling and bucket flushes.
 type Manager struct {
-	collector *Collector
-	bucket    *BucketAggregator
+	connectPhases  [proxy.ConnectPhaseCount]struct{ count, totalNs atomic.Uint64 }
+	tunnelOutcomes sync.Map // fixed proxy outcome names -> *atomic.Uint64
+	collector      *Collector
+	current        atomic.Pointer[metricWindow]
+	now            func() time.Time
+	rotateMu       sync.Mutex
+	retired        []*metricWindow
+	historyMu      sync.Mutex
 	// Separate realtime rings keep per-metric sampling intervals independent.
 	throughputRing  *RealtimeRing
 	connectionsRing *RealtimeRing
@@ -65,14 +72,6 @@ type Manager struct {
 	prevIngressBytes int64
 	prevEgressBytes  int64
 
-	// Baselines used to derive per-bucket deltas from cumulative collector counters.
-	prevBucketGlobal    bucketCounterBaseline
-	prevBucketPlatforms map[string]bucketCounterBaseline
-	stateMu             sync.Mutex
-
-	// Lease lifetime samples are queued from routing hot-path and drained by
-	// bucket loop to avoid lock contention in synchronous route handling.
-	leaseSamplesCh      chan leaseLifetimeSample
 	droppedLeaseSamples atomic.Int64
 
 	// pendingTasks is an ordered retry queue for failed persistence writes.
@@ -88,6 +87,7 @@ type Manager struct {
 
 type persistTask struct {
 	Bucket          *BucketFlushData
+	rebased         bool
 	NodePool        *nodePoolSnapshot
 	GlobalLatency   []int64
 	PlatformLatency map[string][]int64
@@ -97,13 +97,6 @@ type nodePoolSnapshot struct {
 	TotalNodes    int
 	HealthyNodes  int
 	EgressIPCount int
-}
-
-type bucketCounterBaseline struct {
-	Requests     int64
-	Success      int64
-	ProbeEgress  int64
-	ProbeLatency int64
 }
 
 type leaseLifetimeSample struct {
@@ -131,9 +124,9 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if bucketSec <= 0 {
 		bucketSec = 300
 	}
-	return &Manager{
+	m := &Manager{
 		collector:           NewCollector(cfg.LatencyBinMs, cfg.LatencyOverflowMs),
-		bucket:              NewBucketAggregator(bucketSec),
+		now:                 time.Now,
 		throughputRing:      NewRealtimeRing(cfg.ThroughputRealtimeCapacity),
 		connectionsRing:     NewRealtimeRing(cfg.ConnectionsRealtimeCapacity),
 		leasesRing:          NewRealtimeRing(cfg.LeasesRealtimeCapacity),
@@ -143,10 +136,11 @@ func NewManager(cfg ManagerConfig) *Manager {
 		connectionsInterval: time.Duration(connectionsSec) * time.Second,
 		leasesInterval:      time.Duration(leasesSec) * time.Second,
 		bucketSeconds:       bucketSec,
-		prevBucketPlatforms: make(map[string]bucketCounterBaseline),
-		leaseSamplesCh:      make(chan leaseLifetimeSample, leaseSampleQueueSize),
 		stopCh:              make(chan struct{}),
 	}
+	sec := m.now().Unix()
+	m.current.Store(m.newWindow(sec / int64(bucketSec) * int64(bucketSec)))
+	return m
 }
 
 // Start launches background tickers for realtime sampling and bucket flushing.
@@ -169,13 +163,14 @@ func (m *Manager) Stop() {
 	close(m.stopCh)
 	m.wg.Wait()
 
-	// Aggregate any final deltas into current in-memory bucket before force flush.
-	m.syncCurrentBucketState()
-
-	// Final bucket flush on shutdown (enqueue; drain below with bounded retry).
-	if data := m.bucket.ForceFlush(); data != nil {
-		m.enqueuePersistTask(m.buildPersistTask(data))
+	m.historyMu.Lock()
+	defer m.historyMu.Unlock()
+	w := m.advance()
+	m.current.Store(m.newWindow(w.start))
+	for w.writers.Load() != 0 {
+		runtime.Gosched()
 	}
+	m.seal(w, true)
 
 	// Drain pending tasks with bounded retries. Failure is non-fatal.
 	m.drainPendingTasks(3, 500*time.Millisecond)
@@ -186,13 +181,33 @@ func (m *Manager) Stop() {
 // OnRequestFinished records request completion metrics.
 func (m *Manager) OnRequestFinished(ev proxy.RequestFinishedEvent) {
 	latencyMs := ev.DurationNs / 1e6
+	w := m.beginEvent()
+	w.counts.RecordRequest(ev.PlatformID, ev.NetOK, latencyMs, ev.IsConnect)
+	w.writers.Add(-1)
+	if ev.ConnectTimings != nil {
+		for i, d := range ev.ConnectTimings {
+			if d.Observed {
+				m.connectPhases[i].totalNs.Add(uint64(d.Elapsed))
+				m.connectPhases[i].count.Add(1)
+			}
+		}
+	}
+	if ev.IsConnect && ev.TunnelOutcome != "" {
+		counter, ok := m.tunnelOutcomes.Load(ev.TunnelOutcome)
+		if !ok {
+			counter, _ = m.tunnelOutcomes.LoadOrStore(ev.TunnelOutcome, new(atomic.Uint64))
+		}
+		counter.(*atomic.Uint64).Add(1)
+	}
 	m.collector.RecordRequest(ev.PlatformID, ev.NetOK, latencyMs, ev.IsConnect)
 }
 
 // OnTrafficDelta records global traffic bytes (implements proxy.MetricsEventSink).
 func (m *Manager) OnTrafficDelta(ingressBytes, egressBytes int64) {
+	w := m.beginEvent()
+	w.counts.RecordTraffic(ingressBytes, egressBytes)
+	w.writers.Add(-1)
 	m.collector.RecordTraffic(ingressBytes, egressBytes)
-	m.bucket.AddTraffic(ingressBytes, egressBytes)
 }
 
 // OnConnectionLifecycle records connection open/close (implements proxy.MetricsEventSink).
@@ -211,21 +226,29 @@ func (m *Manager) OnConnectionLifecycle(direction proxy.ConnectionDirection, op 
 
 // OnProbeEvent records a probe attempt.
 func (m *Manager) OnProbeEvent(ev ProbeEvent) {
+	w := m.beginEvent()
+	w.counts.RecordProbe(ev.Kind)
+	w.writers.Add(-1)
 	m.collector.RecordProbe(ev.Kind)
 }
 
 // OnLeaseEvent records lease lifecycle for metrics.
 func (m *Manager) OnLeaseEvent(ev LeaseMetricEvent) {
-	if ev.Op.HasLifetimeSample() && ev.LifetimeNs > 0 {
-		select {
-		case m.leaseSamplesCh <- leaseLifetimeSample{
-			PlatformID: ev.PlatformID,
-			LifetimeNs: ev.LifetimeNs,
-		}:
-		default:
-			m.droppedLeaseSamples.Add(1)
-		}
+	if !ev.Op.HasLifetimeSample() || ev.LifetimeNs <= 0 {
+		return
 	}
+	w := m.beginEvent()
+	select {
+	case w.queue <- leaseLifetimeSample{ev.PlatformID, ev.LifetimeNs}:
+	default:
+		m.dropLease(w)
+	}
+	w.writers.Add(-1)
+}
+
+func (m *Manager) LeaseSampleStats() (int, int64, bool) {
+	w := m.current.Load()
+	return len(w.queue), m.droppedLeaseSamples.Load(), w.incomplete.Load()
 }
 
 // --- Query methods (for API handlers) ---
@@ -259,71 +282,6 @@ func (m *Manager) LeasesIntervalSeconds() int { return int(m.leasesInterval.Seco
 
 // RuntimeStats returns the runtime stats provider.
 func (m *Manager) RuntimeStats() RuntimeStatsProvider { return m.runtimeStats }
-
-// SnapshotCurrentTrafficBucket returns unflushed global traffic in current bucket.
-func (m *Manager) SnapshotCurrentTrafficBucket() (bucketStartUnix, ingressBytes, egressBytes int64) {
-	m.advanceAndMaybeFlush(time.Now())
-	return m.bucket.SnapshotTraffic()
-}
-
-// SnapshotCurrentRequestsBucket returns unflushed requests in current bucket.
-// platformID="" means global scope.
-func (m *Manager) SnapshotCurrentRequestsBucket(platformID string) (bucketStartUnix, totalRequests, successRequests int64) {
-	m.advanceAndMaybeFlush(time.Now())
-	return m.bucket.SnapshotRequests(platformID)
-}
-
-// SnapshotCurrentProbeBucket returns unflushed probe count in current bucket.
-func (m *Manager) SnapshotCurrentProbeBucket() (bucketStartUnix, totalCount int64) {
-	m.advanceAndMaybeFlush(time.Now())
-	return m.bucket.SnapshotProbes()
-}
-
-// SnapshotCurrentAccessLatencyBucket returns the in-progress latency histogram
-// for current bucket. platformID="" means global scope.
-func (m *Manager) SnapshotCurrentAccessLatencyBucket(platformID string) (bucketStartUnix int64, buckets []int64) {
-	m.advanceAndMaybeFlush(time.Now())
-	bucketStartUnix = m.bucket.CurrentBucketStartUnix()
-
-	if platformID == "" {
-		snap := m.collector.Snapshot()
-		return bucketStartUnix, append([]int64(nil), snap.LatencyBuckets...)
-	}
-
-	snap, ok := m.collector.PlatformSnapshot(platformID)
-	if !ok {
-		globalSnap := m.collector.Snapshot()
-		return bucketStartUnix, make([]int64, len(globalSnap.LatencyBuckets))
-	}
-	return bucketStartUnix, append([]int64(nil), snap.LatencyBuckets...)
-}
-
-// SnapshotCurrentNodePoolBucket returns a node-pool snapshot for current bucket.
-func (m *Manager) SnapshotCurrentNodePoolBucket() (bucketStartUnix int64, totalNodes, healthyNodes, egressIPCount int, ok bool) {
-	m.advanceAndMaybeFlush(time.Now())
-	bucketStartUnix = m.bucket.CurrentBucketStartUnix()
-
-	if m.runtimeStats == nil {
-		return bucketStartUnix, 0, 0, 0, false
-	}
-	return bucketStartUnix, m.runtimeStats.TotalNodes(), m.runtimeStats.HealthyNodes(), m.runtimeStats.EgressIPCount(), true
-}
-
-// SnapshotCurrentLeaseLifetimeBucket returns lease lifetime percentiles for the
-// in-progress current bucket and platform.
-func (m *Manager) SnapshotCurrentLeaseLifetimeBucket(platformID string) (
-	bucketStartUnix int64,
-	sampleCount int,
-	p1Ms, p5Ms, p50Ms float64,
-) {
-	m.advanceAndMaybeFlush(time.Now())
-	bucketStartUnix, samples := m.bucket.SnapshotLeaseLifetimeSamples(platformID)
-	if len(samples) == 0 {
-		return bucketStartUnix, 0, 0, 0, 0
-	}
-	p1Ms, p5Ms, p50Ms = computePercentiles(samples)
-	return bucketStartUnix, len(samples), p1Ms, p5Ms, p50Ms
-}
 
 // --- Background loops ---
 
@@ -374,30 +332,24 @@ func (m *Manager) leasesLoop() {
 
 func (m *Manager) bucketLoop() {
 	defer m.wg.Done()
-
-	// Align the first tick to the next bucket boundary.
-	// DESIGN.md: bucket_start_unix = (ts_unix / N) * N.
-	now := time.Now().Unix()
-	bucketSec := int64(m.bucketSeconds)
-	nextBoundary := ((now / bucketSec) + 1) * bucketSec
-	initialDelay := time.Duration(nextBoundary-now) * time.Second
-
-	select {
-	case <-time.After(initialDelay):
-		m.flushBucket()
-	case <-m.stopCh:
-		return
+	drain := time.NewTicker(100 * time.Millisecond)
+	defer drain.Stop()
+	next := func() time.Duration {
+		now := m.now()
+		width := int64(m.bucketSeconds)
+		return time.Unix((now.Unix()/width+1)*width, 0).Sub(now)
 	}
-
-	ticker := time.NewTicker(time.Duration(m.bucketSeconds) * time.Second)
-	defer ticker.Stop()
-
+	timer := time.NewTimer(next())
+	defer timer.Stop()
 	for {
 		select {
-		case <-ticker.C:
-			m.flushBucket()
 		case <-m.stopCh:
 			return
+		case <-drain.C:
+			m.drainLeases(m.current.Load())
+		case <-timer.C:
+			m.flushBucket()
+			timer.Reset(next())
 		}
 	}
 }
@@ -453,98 +405,28 @@ func (m *Manager) takeLeasesSample(ts time.Time) {
 }
 
 func (m *Manager) flushBucket() {
-	m.advanceAndMaybeFlush(time.Now())
+	m.historyMu.Lock()
+	defer m.historyMu.Unlock()
+	m.advance()
 	m.flushPendingTasks("[metrics] bucket persistence failed, will retry next tick")
 }
 
-func (m *Manager) aggregateCollectorDeltasIntoBucketLocked() {
-	currentGlobal := m.collector.Snapshot()
-	globalBase := m.prevBucketGlobal
-	globalCurrent := baselineFromSnapshot(currentGlobal)
-
-	globalRequestsDelta := nonNegativeDelta(globalCurrent.Requests, globalBase.Requests)
-	globalSuccessDelta := nonNegativeDelta(globalCurrent.Success, globalBase.Success)
-	if globalSuccessDelta > globalRequestsDelta {
-		globalSuccessDelta = globalRequestsDelta
-	}
-	globalProbeDelta := nonNegativeDelta(
-		globalCurrent.ProbeEgress+globalCurrent.ProbeLatency,
-		globalBase.ProbeEgress+globalBase.ProbeLatency,
-	)
-
-	currentPlatforms := m.collector.PlatformSnapshots()
-	nextPlatformBaseline := make(map[string]bucketCounterBaseline, len(currentPlatforms))
-
-	var sumPlatformRequests int64
-	var sumPlatformSuccess int64
-
-	for pid, snap := range currentPlatforms {
-		cur := baselineFromSnapshot(snap)
-		prev := m.prevBucketPlatforms[pid]
-		nextPlatformBaseline[pid] = cur
-
-		requestDelta := nonNegativeDelta(cur.Requests, prev.Requests)
-		successDelta := nonNegativeDelta(cur.Success, prev.Success)
-		if successDelta > requestDelta {
-			successDelta = requestDelta
+// Caller serializes history reads and persistence, never event writers.
+func (m *Manager) advance() *metricWindow {
+	m.rotate(m.now())
+	m.rotateMu.Lock()
+	old := m.retired
+	m.retired = nil
+	current := m.current.Load()
+	m.rotateMu.Unlock()
+	for _, w := range old {
+		for w.writers.Load() != 0 {
+			runtime.Gosched()
 		}
-
-		if requestDelta != 0 {
-			m.bucket.AddRequestCounts(pid, requestDelta, successDelta)
-		}
-
-		sumPlatformRequests += requestDelta
-		sumPlatformSuccess += successDelta
+		m.seal(w, false)
 	}
-
-	globalOnlyRequests := nonNegativeDelta(globalRequestsDelta, sumPlatformRequests)
-	globalOnlySuccess := nonNegativeDelta(globalSuccessDelta, sumPlatformSuccess)
-	if globalOnlySuccess > globalOnlyRequests {
-		globalOnlySuccess = globalOnlyRequests
-	}
-	if globalOnlyRequests != 0 {
-		m.bucket.AddRequestCounts("", globalOnlyRequests, globalOnlySuccess)
-	}
-
-	if globalProbeDelta != 0 {
-		m.bucket.AddProbeCount(globalProbeDelta)
-	}
-
-	m.prevBucketGlobal = globalCurrent
-	m.prevBucketPlatforms = nextPlatformBaseline
-}
-
-func (m *Manager) drainLeaseLifetimeSamplesLocked() {
-	for {
-		select {
-		case sample := <-m.leaseSamplesCh:
-			m.bucket.AddLeaseLifetime(sample.PlatformID, sample.LifetimeNs)
-		default:
-			dropped := m.droppedLeaseSamples.Swap(0)
-			if dropped > 0 {
-				log.Printf("[metrics] dropped %d lease lifetime samples due to full queue", dropped)
-			}
-			return
-		}
-	}
-}
-
-func (m *Manager) syncCurrentBucketState() {
-	m.stateMu.Lock()
-	defer m.stateMu.Unlock()
-	m.aggregateCollectorDeltasIntoBucketLocked()
-	m.drainLeaseLifetimeSamplesLocked()
-}
-
-func (m *Manager) advanceAndMaybeFlush(now time.Time) {
-	m.stateMu.Lock()
-	m.aggregateCollectorDeltasIntoBucketLocked()
-	m.drainLeaseLifetimeSamplesLocked()
-	data := m.bucket.MaybeFlush(now)
-	m.stateMu.Unlock()
-	if data != nil {
-		m.enqueuePersistTask(m.buildPersistTask(data))
-	}
+	m.drainLeases(current)
+	return current
 }
 
 func (m *Manager) flushPendingTasks(errPrefix string) {
@@ -566,42 +448,6 @@ func (m *Manager) flushPendingTasks(errPrefix string) {
 	}
 }
 
-func baselineFromSnapshot(s CountersSnapshot) bucketCounterBaseline {
-	return bucketCounterBaseline{
-		Requests:     s.Requests,
-		Success:      s.SuccessRequests,
-		ProbeEgress:  s.ProbeEgress,
-		ProbeLatency: s.ProbeLatency,
-	}
-}
-
-func nonNegativeDelta(current, previous int64) int64 {
-	delta := current - previous
-	if delta < 0 {
-		return 0
-	}
-	return delta
-}
-
-func (m *Manager) buildPersistTask(data *BucketFlushData) *persistTask {
-	if data == nil {
-		return nil
-	}
-	task := &persistTask{
-		Bucket:          data,
-		GlobalLatency:   m.collector.SwapLatencyBuckets(),
-		PlatformLatency: m.collector.PlatformSwapAll(),
-	}
-	if m.runtimeStats != nil {
-		task.NodePool = &nodePoolSnapshot{
-			TotalNodes:    m.runtimeStats.TotalNodes(),
-			HealthyNodes:  m.runtimeStats.HealthyNodes(),
-			EgressIPCount: m.runtimeStats.EgressIPCount(),
-		}
-	}
-	return task
-}
-
 func (m *Manager) writePersistTask(task *persistTask) error {
 	if task == nil || task.Bucket == nil {
 		return nil
@@ -610,6 +456,12 @@ func (m *Manager) writePersistTask(task *persistTask) error {
 		return fmt.Errorf("metrics repo is nil")
 	}
 
+	if !task.rebased {
+		if err := m.repo.mergePreviousRun(task); err != nil {
+			return fmt.Errorf("restore bucket baseline: %w", err)
+		}
+		task.rebased = true
+	}
 	if err := m.repo.WriteBucket(task.Bucket); err != nil {
 		return fmt.Errorf("write bucket: %w", err)
 	}
@@ -692,4 +544,24 @@ func (m *Manager) drainPendingTasks(maxAttempts int, retryDelay time.Duration) {
 		}
 		m.popPendingTask()
 	}
+}
+
+func (m *Manager) TunnelOutcomes() map[string]uint64 {
+	out := make(map[string]uint64)
+	m.tunnelOutcomes.Range(func(k, v any) bool { out[k.(string)] = v.(*atomic.Uint64).Load(); return true })
+	return out
+}
+
+func (m *Manager) ConnectPhaseStats() map[string]map[string]uint64 {
+	names := [proxy.ConnectPhaseCount]string{
+		proxy.PhaseRoute: "route", proxy.PhaseDialFirst: "dial_first", proxy.PhaseDialSecond: "dial_second",
+		proxy.PhaseHandshake: "early_handshake", proxy.PhaseWrite200: "write_200",
+		proxy.PhaseFirstUpload: "first_upload", proxy.PhaseFirstDownload: "first_download",
+	}
+	out := make(map[string]map[string]uint64, len(names))
+	for i, name := range names {
+		c := &m.connectPhases[i]
+		out[name] = map[string]uint64{"count": c.count.Load(), "total_ns": c.totalNs.Load()}
+	}
+	return out
 }

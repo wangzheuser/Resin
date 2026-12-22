@@ -28,12 +28,11 @@ func ExtractDomain(target string) string {
 
 	host := target
 
-	// Split off port. net.SplitHostPort handles both "host:port" and "[ipv6]:port".
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	} else {
-		// Handle bare bracketed IPv6 like "[::1]" -> "::1".
-		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+	// Bare names cannot have a port. Avoid constructing a SplitHostPort error.
+	if strings.Contains(host, ":") || strings.HasPrefix(host, "[") {
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 			host = host[1 : len(host)-1]
 		}
 	}

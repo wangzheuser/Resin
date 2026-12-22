@@ -80,6 +80,24 @@ func (l *requestLifecycle) finish() {
 	durationNs := time.Since(l.startedAt).Nanoseconds()
 	l.finished.DurationNs = durationNs
 	l.log.DurationNs = durationNs
+	if l.finished.IsConnect && l.finished.TunnelOutcome == "" {
+		switch l.log.UpstreamStage {
+		case "connect_no_ingress_traffic":
+			l.finished.TunnelOutcome = "no_reply"
+		case "connect_zero_traffic":
+			l.finished.TunnelOutcome = "zero_traffic"
+		case "connect_no_egress_traffic":
+			l.finished.TunnelOutcome = "one_way"
+		case "connect_dial", "connect_direct_dial":
+			if l.log.UpstreamErrKind == "timeout" {
+				l.finished.TunnelOutcome = "dial_timeout"
+			} else {
+				l.finished.TunnelOutcome = "dial_error"
+			}
+		default:
+			l.finished.TunnelOutcome = "other"
+		}
+	}
 	l.events.EmitRequestFinished(l.finished)
 	l.events.EmitRequestLog(l.log)
 }

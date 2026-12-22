@@ -32,6 +32,7 @@ export type NodeSummary = {
     checked_at: number;
     expires_at: number;
   };
+  egress_freshness?: "fresh" | "due" | "expired" | "unknown";
   egress_verification?: "pending" | "stable" | "unverified" | "expired";
   reference_latency_ms?: number;
   region?: string;

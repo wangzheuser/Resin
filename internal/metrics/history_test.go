@@ -33,9 +33,7 @@ func TestQueryHistoryTraffic_AdvancesStaleBucketWithoutBucketLoop(t *testing.T) 
 	currentAligned := (nowUnix / bucketSec) * bucketSec
 	staleStart := currentAligned - bucketSec
 
-	mgr.bucket.mu.Lock()
-	mgr.bucket.currentStart = staleStart
-	mgr.bucket.mu.Unlock()
+	mgr.current.Store(mgr.newWindow(staleStart))
 
 	mgr.OnTrafficDelta(111, 222)
 
@@ -51,8 +49,8 @@ func TestQueryHistoryTraffic_AdvancesStaleBucketWithoutBucketLoop(t *testing.T) 
 	if rows[0].BucketStartUnix != currentAligned {
 		t.Fatalf("current bucket_start_unix: got %d, want %d", rows[0].BucketStartUnix, currentAligned)
 	}
-	if rows[0].IngressBytes != 0 || rows[0].EgressBytes != 0 {
-		t.Fatalf("current bucket traffic: got ingress=%d egress=%d, want 0/0", rows[0].IngressBytes, rows[0].EgressBytes)
+	if rows[0].IngressBytes != 111 || rows[0].EgressBytes != 222 {
+		t.Fatalf("current bucket traffic: got ingress=%d egress=%d, want 111/222", rows[0].IngressBytes, rows[0].EgressBytes)
 	}
 
 	flushed, err := repo.QueryTraffic(staleStart, staleStart)
@@ -62,8 +60,8 @@ func TestQueryHistoryTraffic_AdvancesStaleBucketWithoutBucketLoop(t *testing.T) 
 	if len(flushed) != 1 {
 		t.Fatalf("stale rows len: got %d, want 1", len(flushed))
 	}
-	if flushed[0].IngressBytes != 111 || flushed[0].EgressBytes != 222 {
-		t.Fatalf("stale row traffic: got ingress=%d egress=%d, want 111/222", flushed[0].IngressBytes, flushed[0].EgressBytes)
+	if flushed[0].IngressBytes != 0 || flushed[0].EgressBytes != 0 {
+		t.Fatalf("stale row traffic: got ingress=%d egress=%d, want 0/0", flushed[0].IngressBytes, flushed[0].EgressBytes)
 	}
 }
 
@@ -94,9 +92,7 @@ func TestQueryHistoryRequests_AdvancesAndFlushesAggregatedCounters(t *testing.T)
 	currentAligned := (nowUnix / bucketSec) * bucketSec
 	staleStart := currentAligned - bucketSec
 
-	mgr.bucket.mu.Lock()
-	mgr.bucket.currentStart = staleStart
-	mgr.bucket.mu.Unlock()
+	mgr.current.Store(mgr.newWindow(staleStart))
 
 	mgr.OnRequestFinished(proxy.RequestFinishedEvent{
 		PlatformID: platformID,
@@ -121,18 +117,15 @@ func TestQueryHistoryRequests_AdvancesAndFlushesAggregatedCounters(t *testing.T)
 	if rows[0].BucketStartUnix != currentAligned {
 		t.Fatalf("current bucket_start_unix: got %d, want %d", rows[0].BucketStartUnix, currentAligned)
 	}
-	if rows[0].TotalRequests != 0 || rows[0].SuccessRequests != 0 {
-		t.Fatalf("current bucket requests: got total=%d success=%d, want 0/0", rows[0].TotalRequests, rows[0].SuccessRequests)
+	if rows[0].TotalRequests != 2 || rows[0].SuccessRequests != 1 {
+		t.Fatalf("current bucket requests: got total=%d success=%d, want 2/1", rows[0].TotalRequests, rows[0].SuccessRequests)
 	}
 
 	flushed, err := repo.QueryRequests(staleStart, staleStart, platformID)
 	if err != nil {
 		t.Fatalf("repo.QueryRequests(stale): %v", err)
 	}
-	if len(flushed) != 1 {
-		t.Fatalf("stale rows len: got %d, want 1", len(flushed))
-	}
-	if flushed[0].TotalRequests != 2 || flushed[0].SuccessRequests != 1 {
-		t.Fatalf("stale row requests: got total=%d success=%d, want 2/1", flushed[0].TotalRequests, flushed[0].SuccessRequests)
+	if len(flushed) != 0 {
+		t.Fatalf("unexpected platform rows before first event: %+v", flushed)
 	}
 }

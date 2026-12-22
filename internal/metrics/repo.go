@@ -54,6 +54,10 @@ CREATE TABLE IF NOT EXISTS metric_node_pool_bucket (
 	egress_ip_count   INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS metric_lease_partial_bucket (
+ bucket_start_unix INTEGER PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS metric_lease_lifetime_bucket (
 	bucket_start_unix INTEGER NOT NULL,
 	platform_id       TEXT NOT NULL,
@@ -150,6 +154,12 @@ func (r *MetricsRepo) WriteBucket(data *BucketFlushData) error {
 		return fmt.Errorf("metrics repo upsert probe: %w", err)
 	}
 
+	// Mark the whole window conservatively when a dropped sample has no stored dimension.
+	if data.LeaseIncomplete {
+		if _, err = tx.Exec("INSERT OR IGNORE INTO metric_lease_partial_bucket VALUES (?)", data.BucketStartUnix); err != nil {
+			return err
+		}
+	}
 	// Lease lifetimes.
 	for pid, acc := range data.LeaseLifetimes {
 		if len(acc.Samples) == 0 {
@@ -393,6 +403,7 @@ func (r *MetricsRepo) QueryAccessLatency(from, to int64, platformID string) ([]A
 
 // LeaseLifetimeBucketRow holds a single lease lifetime histogram bucket result.
 type LeaseLifetimeBucketRow struct {
+	Incomplete      bool
 	BucketStartUnix int64   `json:"bucket_start_unix"`
 	PlatformID      string  `json:"platform_id"`
 	SampleCount     int     `json:"sample_count"`
@@ -403,8 +414,9 @@ type LeaseLifetimeBucketRow struct {
 
 // QueryLeaseLifetime returns lease lifetime buckets in a time range.
 func (r *MetricsRepo) QueryLeaseLifetime(from, to int64, platformID string) ([]LeaseLifetimeBucketRow, error) {
-	q := `SELECT bucket_start_unix, platform_id, sample_count, p1_ms, p5_ms, p50_ms
-		FROM metric_lease_lifetime_bucket WHERE bucket_start_unix >= ? AND bucket_start_unix <= ?`
+	q := `SELECT bucket_start_unix, platform_id, sample_count, p1_ms, p5_ms, p50_ms,
+ bucket_start_unix IN (SELECT bucket_start_unix FROM metric_lease_partial_bucket)
+ FROM metric_lease_lifetime_bucket WHERE bucket_start_unix >= ? AND bucket_start_unix <= ?`
 	args := []interface{}{from, to}
 	if platformID != "" {
 		q += " AND platform_id = ?"
@@ -420,10 +432,72 @@ func (r *MetricsRepo) QueryLeaseLifetime(from, to int64, platformID string) ([]L
 	var result []LeaseLifetimeBucketRow
 	for rows.Next() {
 		var row LeaseLifetimeBucketRow
-		if err := rows.Scan(&row.BucketStartUnix, &row.PlatformID, &row.SampleCount, &row.P1Ms, &row.P5Ms, &row.P50Ms); err != nil {
+		if err := rows.Scan(&row.BucketStartUnix, &row.PlatformID, &row.SampleCount, &row.P1Ms, &row.P5Ms, &row.P50Ms, &row.Incomplete); err != nil {
 			continue
 		}
 		result = append(result, row)
 	}
 	return result, rows.Err()
+}
+
+// Only a restarted process has data under the same key. Read all bases before
+// mutating the task, then retry absolute writes, never additive UPSERTs.
+func (r *MetricsRepo) mergePreviousRun(t *persistTask) error {
+	b := t.Bucket
+	at := b.BucketStartUnix
+	traffic, err := r.QueryTraffic(at, at)
+	if err != nil || len(traffic) == 0 {
+		return err
+	}
+	probes, err := r.QueryProbes(at, at)
+	if err != nil {
+		return err
+	}
+	leases, err := r.QueryLeaseLifetime(at, at, "")
+	if err != nil {
+		return err
+	}
+	requests := make(map[string]requestAccum, len(b.Requests))
+	latencies := make(map[string][]int64, len(b.Requests))
+	for id, v := range b.Requests {
+		rows, err := r.QueryRequests(at, at, id)
+		if err != nil {
+			return err
+		}
+		if len(rows) > 0 {
+			v.Total += rows[0].TotalRequests
+			v.Success += rows[0].SuccessRequests
+		}
+		requests[id] = v
+		hist, err := r.QueryAccessLatency(at, at, id)
+		if err != nil {
+			return err
+		}
+		cur := t.PlatformLatency[id]
+		if id == "" {
+			cur = t.GlobalLatency
+		}
+		if len(hist) > 0 {
+			prev := decodeLatencyBucketsJSON(hist[0].BucketsJSON)
+			cur = mergeLatencyBuckets(prev, cur)
+		}
+		latencies[id] = cur
+	}
+	b.Requests = requests
+	t.GlobalLatency = latencies[""]
+	delete(latencies, "")
+	t.PlatformLatency = latencies
+	b.Traffic.IngressBytes += traffic[0].IngressBytes
+	b.Traffic.EgressBytes += traffic[0].EgressBytes
+	if len(probes) > 0 {
+		b.Probes.Total += probes[0].TotalCount
+	}
+	for _, prev := range leases {
+		if b.LeaseLifetimes[prev.PlatformID] != nil {
+			// Percentiles cannot be combined without the original observations.
+			delete(b.LeaseLifetimes, prev.PlatformID)
+			b.LeaseIncomplete = true
+		}
+	}
+	return nil
 }

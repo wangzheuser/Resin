@@ -143,14 +143,9 @@ func TestOnLeaseEvent_IgnoresNonPositiveLifetimeSamples(t *testing.T) {
 	mgr.OnLeaseEvent(LeaseMetricEvent{PlatformID: "p1", Op: LeaseOpRemove, LifetimeNs: 0})
 	mgr.OnLeaseEvent(LeaseMetricEvent{PlatformID: "p1", Op: LeaseOpExpire, LifetimeNs: -1})
 	mgr.OnLeaseEvent(LeaseMetricEvent{PlatformID: "p1", Op: LeaseOpRemove, LifetimeNs: 1})
-	mgr.syncCurrentBucketState()
-
-	data := mgr.bucket.ForceFlush()
-	if data == nil {
-		t.Fatal("expected flushed bucket data")
-	}
-	acc, ok := data.LeaseLifetimes["p1"]
-	if !ok {
+	w := mgr.advance()
+	acc := w.leases["p1"]
+	if acc == nil {
 		t.Fatal("expected p1 lease lifetime bucket")
 	}
 	if len(acc.Samples) != 1 || acc.Samples[0] != 1 {
@@ -180,6 +175,10 @@ func TestFlushBucket_RetainsPendingTaskUntilRepoRecovers(t *testing.T) {
 		RuntimeStats:                managerTestRuntimeStats{},
 	})
 
+	// Freeze time across the failed write and retry; a real second can pass
+	// while the test closes and reopens SQLite on a busy worker.
+	now := time.Unix(mgr.current.Load().start, 0)
+	mgr.now = func() time.Time { return now }
 	mgr.OnTrafficDelta(100, 200)
 	mgr.OnRequestFinished(proxy.RequestFinishedEvent{
 		PlatformID: "plat-1",
@@ -193,9 +192,7 @@ func TestFlushBucket_RetainsPendingTaskUntilRepoRecovers(t *testing.T) {
 	})
 
 	// Force current bucket to be due for flush.
-	mgr.bucket.mu.Lock()
-	mgr.bucket.currentStart = time.Now().Unix() - 2
-	mgr.bucket.mu.Unlock()
+	now = now.Add(time.Second)
 
 	if err := repo.Close(); err != nil {
 		t.Fatalf("repo.Close: %v", err)

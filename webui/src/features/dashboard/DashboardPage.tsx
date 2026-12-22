@@ -878,6 +878,9 @@ export function DashboardPage() {
   const successRequests = requestItems.reduce((acc, item) => acc + item.success_requests, 0);
 
   const snapshotNodePool = globalData?.snapshot_node_pool;
+  const metric = (value?: number) => typeof value === "number" && Number.isFinite(value) ? formatCount(value) : t("未提供");
+  const outcomes = snapshotNodePool?.tunnel_outcomes;
+  const outcome = (name: string) => metric(outcomes ? outcomes[name] ?? 0 : undefined);
   const uniqueHealthyEgressIPs = snapshotNodePool?.healthy_egress_ip_count ?? 0;
   const nodeHealthRate = snapshotNodePool ? successRate(snapshotNodePool.total_nodes, snapshotNodePool.healthy_nodes) : 0;
 
@@ -965,6 +968,35 @@ export function DashboardPage() {
           </div>
         </Card>
       </div>
+
+      <Card className="dashboard-panel">
+        <div className="dashboard-panel-header">
+          <h3>{t("连接与出口诊断")}</h3>
+          <p>{t("当前实例，自启动累计；与上方时间范围无关。")}</p>
+        </div>
+        <div className="dashboard-summary-inline">
+          <span>{t("已接纳 / 上限")} {metric(snapshotNodePool?.inbound_admitted_current)} / {metric(snapshotNodePool?.inbound_limit)}</span>
+          <span>{t("接纳峰值")} {metric(snapshotNodePool?.inbound_admitted_peak)}</span>
+          <span>{t("容量拒绝")} {metric(snapshotNodePool?.inbound_rejected_limit_total)}</span>
+          <span>{t("租约样本排队 / 丢失")} {metric(snapshotNodePool?.lease_sample_queue_depth)} / {metric(snapshotNodePool?.lease_samples_dropped_total)}</span>
+          {snapshotNodePool?.lease_samples_incomplete && <Badge variant="warning">{t("当前租约样本不完整")}</Badge>}
+        </div>
+        <div className="dashboard-summary-inline">
+          <span>{t("待补测 / 过期节点")} {metric(snapshotNodePool?.egress_due_nodes)} / {metric(snapshotNodePool?.egress_expired_nodes)}</span>
+          <span>{t("仅有过期样本的出口")} {metric(snapshotNodePool?.egress_expired_only_ips)}</span>
+          <span>{t("近 15 分钟补测成功节点")} {metric(snapshotNodePool?.egress_rechecked_nodes_15m)}</span>
+          <span>{t("无回包")} {outcome("no_reply")}</span>
+          <span>{t("拨号超时")} {outcome("dial_timeout")}</span>
+          <span>{t("双向传输后策略关闭")} {outcome("policy_close")}</span>
+          <span>{t("建连取消")} {outcome("canceled")}</span>
+          <span>{t("切换出口时取消")} {metric(snapshotNodePool?.route_failover_canceled)}</span>
+        </div>
+        <div className="dashboard-summary-inline">
+          <span>{t("无回包规则试算（不改变选路）")}</span>
+          <span>{t("模拟触发")} {metric(snapshotNodePool?.no_ingress_shadow_windows)}</span>
+          <span>{t("命中 / 其中网络正常")} {metric(snapshotNodePool?.no_ingress_shadow_hits)} / {metric(snapshotNodePool?.no_ingress_shadow_net_ok)}</span>
+        </div>
+      </Card>
 
       <div className="dashboard-main-grid">
         <Card className="dashboard-panel span-2">

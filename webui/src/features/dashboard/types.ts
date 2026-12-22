@@ -72,6 +72,7 @@ export type HistoryNodePoolItem = {
 };
 
 export type HistoryLeaseLifetimeItem = {
+  incomplete?: boolean;
   bucket_start: string;
   bucket_end: string;
   sample_count: number;
@@ -94,7 +95,27 @@ export type HistoryLeaseLifetimeResponse = HistoryResponse<HistoryLeaseLifetimeI
   platform_id: string;
 };
 
-export type SnapshotNodePool = {
+export type EgressAgeStats = {
+  egress_rechecked_nodes_15m?: number;
+  egress_due_nodes?: number;
+  egress_expired_nodes?: number;
+  egress_expired_only_ips?: number;
+};
+
+export type SnapshotNodePool = EgressAgeStats & {
+  inbound_limit?: number;
+  inbound_admitted_current?: number;
+  inbound_admitted_peak?: number;
+  inbound_rejected_limit_total?: number;
+  lease_sample_queue_depth?: number;
+  lease_samples_dropped_total?: number;
+  lease_samples_incomplete?: boolean;
+  no_ingress_shadow_windows?: number;
+  no_ingress_shadow_hits?: number;
+  no_ingress_shadow_net_ok?: number;
+  no_ingress_shadow_no_reply?: number;
+  route_failover_canceled?: number;
+  tunnel_outcomes?: Record<string, number>;
   generated_at: string;
   total_nodes: number;
   healthy_nodes: number;
@@ -102,7 +123,7 @@ export type SnapshotNodePool = {
   healthy_egress_ip_count: number;
 };
 
-export type SnapshotPlatformNodePool = {
+export type SnapshotPlatformNodePool = EgressAgeStats & {
   generated_at: string;
   platform_id: string;
   routable_node_count: number;

@@ -435,6 +435,9 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 		proxyErr := classifyUpstreamError(err)
 		if proxyErr == nil || errors.Is(r.Context().Err(), context.Canceled) {
+			if attempt > 0 {
+				p.router.RecordFailoverCanceled()
+			}
 			// context.Canceled — skip health recording, close silently.
 			// Request ended due to client-side cancellation before upstream
 			// response; treat as net-ok in request log semantics.
@@ -541,9 +544,15 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 	defer lifecycle.finish()
 	lifecycle.setAccount(account)
 
+	lifecycle.finished.ConnectTimings = new(ConnectTimings)
+	var observation routing.ConnectObservation
 	prepare := prepareConnectTunnel(
 		r.Context(),
 		tunnelDeps{
+			timings: lifecycle.finished.ConnectTimings,
+			onRoute: func(route routing.RouteResult) {
+				observation = p.router.BeginConnectObservation(route, target, lifecycle.startedAt)
+			},
 			router:      p.router,
 			pool:        p.pool,
 			health:      p.health,
@@ -556,6 +565,15 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 	)
 	if prepare.route.PlatformID != "" {
 		lifecycle.setRouteResult(prepare.route)
+		defer func() {
+			if prepare.canceled || lifecycle.finished.TunnelOutcome == "client_close" {
+				return
+			}
+			entry := &lifecycle.log
+			both := entry.IngressBytes > 0 && entry.EgressBytes > 0
+			noReply := entry.HTTPStatus == http.StatusOK && entry.UpstreamStage == "connect_no_ingress_traffic" && entry.EgressBytes > 0 && entry.IngressBytes == 0
+			observation.Finish(entry.NetOK, both, noReply)
+		}()
 	}
 	if prepare.session == nil {
 		if prepare.proxyErr != nil {
@@ -566,6 +584,7 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 			lifecycle.setHTTPStatus(prepare.proxyErr.HTTPCode)
 			writeProxyError(w, prepare.proxyErr)
 		} else if prepare.canceled {
+			lifecycle.finished.TunnelOutcome = "canceled"
 			lifecycle.setNetOK(true)
 		}
 		return
@@ -592,10 +611,12 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Write the raw CONNECT success line with proper reason phrase.
+	writeStart := time.Now()
 	if _, err := clientBuf.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		prepare.session.upstreamConn.Close()
 		clientConn.Close()
 		lifecycle.setProxyError(ErrUpstreamRequestFailed)
+		lifecycle.finished.TunnelOutcome = "client_close"
 		lifecycle.setUpstreamError("connect_client_response_write", err)
 		lifecycle.setNetOK(false)
 		return
@@ -604,25 +625,19 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 		prepare.session.upstreamConn.Close()
 		clientConn.Close()
 		lifecycle.setProxyError(ErrUpstreamRequestFailed)
+		lifecycle.finished.TunnelOutcome = "client_close"
 		lifecycle.setUpstreamError("connect_client_response_flush", err)
 		lifecycle.setNetOK(false)
 		return
 	}
+	lifecycle.finished.ConnectTimings[PhaseWrite200].add(time.Since(writeStart))
 	lifecycle.setHTTPStatus(http.StatusOK)
 	relay := pumpPreparedTunnel(clientConn, clientBuf.Reader, prepare.session, tunnelPumpOptions{
 		requireBidirectionalTraffic: true,
 		idleTimeout:                 p.tunnelOpts.idleTimeout,
 		maxLifetime:                 p.tunnelOpts.maxLifetime,
 	})
-	lifecycle.addIngressBytes(relay.ingressBytes)
-	lifecycle.addEgressBytes(relay.egressBytes)
-	if relay.proxyErr != nil {
-		lifecycle.setProxyError(relay.proxyErr)
-		lifecycle.setUpstreamError(relay.upstreamStage, relay.upstreamErr)
-	}
-	lifecycle.setNetOK(relay.netOK)
-	detail := summarizeUpstreamError(relay.upstreamErr)
-	prepare.session.recordResult(relay.netOK, detail.Kind, !relay.netOK && shouldRecordTargetEgressFailure(detail))
+	lifecycle.finishTunnel(prepare.session, relay)
 }
 
 // shouldRecordForwardCopyFailure decides whether an HTTP response body copy

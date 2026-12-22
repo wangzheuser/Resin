@@ -563,13 +563,17 @@ func oldestPeriodicFirst(candidates []periodicCandidate) {
 	})
 }
 
+func (m *ProbeManager) egressInterval() time.Duration {
+	if m.maxEgressTestInterval != nil {
+		return m.maxEgressTestInterval()
+	}
+	return 24 * time.Hour
+}
+
 // scanEgress iterates all pool nodes and probes those due for egress check.
 func (m *ProbeManager) scanEgress() {
 	now := time.Now()
-	interval := 24 * time.Hour // default MaxEgressTestInterval
-	if m.maxEgressTestInterval != nil {
-		interval = m.maxEgressTestInterval()
-	}
+	interval := m.egressInterval()
 	lookahead := 15 * time.Second
 	subLookup := m.pool.MakeSubLookup()
 	// Range has a fixed bucket order. Select across the entire due set before
@@ -609,7 +613,12 @@ func (m *ProbeManager) scanEgress() {
 
 		// Check if due: lastAttempt + interval - lookahead <= now.
 		if lastCheck > 0 {
-			nextDue := time.Unix(0, lastCheck).Add(interval).Add(-lookahead)
+			cadence := interval
+			if entry.GetEgressIP().IsValid() && entry.EgressFreshness(now, interval) != "fresh" {
+				// A failed refresh must not postpone confirmation for another full day.
+				cadence = min(interval, 15*time.Minute)
+			}
+			nextDue := time.Unix(0, lastCheck).Add(cadence).Add(-lookahead)
 			if now.Before(nextDue) {
 				return true // not yet due
 			}
@@ -1103,6 +1112,12 @@ func (m *ProbeManager) performEgressProbeContext(ctx context.Context, hash node.
 		// otherwise usable exits, so an invalid trace is a target-level failure.
 		m.pool.UpdateNodeEgressIP(hash, nil, nil)
 		return netip.Addr{}, egressProbeParseError, err
+	}
+	if entry, ok := m.pool.GetEntry(hash); ok {
+		now := time.Now()
+		if entry.GetEgressIP().IsValid() && entry.EgressFreshness(now, m.egressInterval()) != "fresh" {
+			entry.LastEgressRecheckSuccess.Store(now.UnixNano())
+		}
 	}
 	m.pool.UpdateNodeEgressIP(hash, &ip, loc)
 	m.pool.RecordResult(hash, true)

@@ -1,5 +1,7 @@
 package proxy
 
+import "time"
+
 type ProxyType int
 
 const (
@@ -30,14 +32,41 @@ type ConnectionLifecycleEvent struct {
 	Op        ConnectionOp
 }
 
+// Phase durations are process metrics only. First bytes are relative to relay start.
+const (
+	PhaseRoute = iota
+	PhaseDialFirst
+	PhaseDialSecond
+	PhaseHandshake
+	PhaseWrite200
+	PhaseFirstUpload
+	PhaseFirstDownload
+	ConnectPhaseCount
+)
+
+// A loopback operation can finish in the same clock tick. Zero duration is valid.
+type PhaseTiming struct {
+	Elapsed  time.Duration
+	Observed bool
+}
+
+func (p *PhaseTiming) add(d time.Duration) {
+	p.Elapsed += d
+	p.Observed = true
+}
+
+type ConnectTimings [ConnectPhaseCount]PhaseTiming
+
 // RequestFinishedEvent is emitted when a proxy request completes.
 // Used by the metrics subsystem (Phase 8).
 type RequestFinishedEvent struct {
-	PlatformID string
-	ProxyType  ProxyType // 1=http forward, 2=reverse, 3=socks5 forward
-	IsConnect  bool
-	NetOK      bool
-	DurationNs int64
+	TunnelOutcome  string
+	ConnectTimings *ConnectTimings
+	PlatformID     string
+	ProxyType      ProxyType // 1=http forward, 2=reverse, 3=socks5 forward
+	IsConnect      bool
+	NetOK          bool
+	DurationNs     int64
 }
 
 // RequestLogEntry captures per-request details for the structured request log.

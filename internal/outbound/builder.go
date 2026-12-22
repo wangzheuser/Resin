@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	sbOutbound "github.com/sagernet/sing-box/adapter/outbound"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
@@ -21,6 +22,7 @@ import (
 	"github.com/sagernet/sing/common"
 	sJson "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 )
 
 // OutboundBuilder creates outbound instances from raw node options.
@@ -189,6 +191,17 @@ func (b *SingboxBuilder) Build(rawOptions json.RawMessage, relayPlatformIDs ...s
 		return nil, fmt.Errorf("prepare outbound dialer: %w", err)
 	}
 
+	var wgStartup pause.Manager
+	if outboundConfig.Type == C.TypeWireGuard {
+		// Keep the startup signal local: the builder is shared by parallel warmups.
+		local := pause.WithDefaultManager(service.ContextWithRegistry(buildCtx, service.NewRegistry()))
+		wgStartup = service.FromContext[pause.Manager](local)
+		wgStartup.DevicePause()
+		buildCtx = service.ContextWithRegistry(buildCtx, &dialServiceRegistry{
+			Registry: service.RegistryFromContext(local), parent: service.RegistryFromContext(buildCtx),
+		})
+	}
+
 	// 2. Create the outbound instance via the registry.
 	ob, err := b.registry.CreateOutbound(
 		buildCtx,
@@ -204,10 +217,19 @@ func (b *SingboxBuilder) Build(rawOptions json.RawMessage, relayPlatformIDs ...s
 
 	// 3. Run lifecycle start stages. On failure, close and return error.
 	for _, stage := range adapter.ListStartStages {
-		if err := adapter.LegacyStart(ob, stage); err != nil {
-			_ = common.Close(ob)
-			return nil, fmt.Errorf("outbound start %s [%s]: %w", stage, outboundConfig.Type, err)
+		if startErr := adapter.LegacyStart(ob, stage); startErr != nil {
+			err = fmt.Errorf("outbound start %s [%s]: %w", stage, outboundConfig.Type, startErr)
+			break
 		}
+	}
+	if wgStartup != nil {
+		// sing-box 1.12 queues TUN Up asynchronously. Its wake callback calls Up
+		// synchronously, so Close cannot race the initial Up in wireguard-go beta.7.
+		wgStartup.DeviceWake()
+	}
+	if err != nil {
+		_ = common.Close(ob)
+		return nil, err
 	}
 
 	if cleanup {

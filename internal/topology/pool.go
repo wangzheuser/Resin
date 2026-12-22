@@ -712,7 +712,8 @@ func (p *GlobalNodePool) UpdateNodeEgressIP(hash node.Hash, ip *netip.Addr, loc 
 	}
 
 	nowNs := time.Now().UnixNano()
-	entry.LastEgressUpdateAttempt.Store(nowNs)
+	lastAttempt := entry.LastEgressUpdateAttempt.Swap(nowNs)
+	recovered := ip != nil && lastAttempt > entry.LastEgressUpdate.Load()
 
 	oldIP := entry.GetEgressIP()
 	oldRegion := entry.GetEgressRegion()
@@ -745,7 +746,7 @@ func (p *GlobalNodePool) UpdateNodeEgressIP(hash node.Hash, ip *netip.Addr, loc 
 		}
 	}
 
-	if ipChanged || regionChanged {
+	if ipChanged || regionChanged || recovered {
 		p.notifyAllPlatformsDirty(hash)
 	}
 	if p.onNodeDynamicChanged != nil {

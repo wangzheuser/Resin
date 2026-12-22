@@ -4,22 +4,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"time"
 )
 
-func (m *Manager) prepareHistoryRead(now time.Time) error {
+func (m *Manager) prepareHistoryRead() (*metricWindow, error) {
 	if m.repo == nil {
-		return fmt.Errorf("metrics repo is nil")
+		return nil, fmt.Errorf("metrics repo is nil")
 	}
-	// Ensure current bucket state is advanced even if bucketLoop is delayed.
-	m.advanceAndMaybeFlush(now)
-	// Opportunistically persist due/pending buckets.
+	w := m.advance()
 	m.flushPendingTasks("[metrics] history-triggered persistence failed, will retry next tick")
-	return nil
+	if _, ok := m.peekPendingTask(); ok {
+		return nil, fmt.Errorf("metrics persistence pending")
+	}
+	return w, nil
 }
 
 func (m *Manager) QueryHistoryTraffic(fromUnix, toUnix int64) ([]TrafficBucketRow, error) {
-	if err := m.prepareHistoryRead(time.Now()); err != nil {
+	m.historyMu.Lock()
+	defer m.historyMu.Unlock()
+	w, err := m.prepareHistoryRead()
+	if err != nil {
 		return nil, err
 	}
 	rows, err := m.repo.QueryTraffic(fromUnix, toUnix)
@@ -27,7 +30,8 @@ func (m *Manager) QueryHistoryTraffic(fromUnix, toUnix int64) ([]TrafficBucketRo
 		return nil, err
 	}
 
-	currentBucketStart, currentIngress, currentEgress := m.bucket.SnapshotTraffic()
+	snap := w.snapshot("")
+	currentBucketStart, currentIngress, currentEgress := w.start, snap.IngressBytes, snap.EgressBytes
 	if bucketInRangeUnix(currentBucketStart, fromUnix, toUnix) {
 		merged := false
 		for i := range rows {
@@ -52,7 +56,10 @@ func (m *Manager) QueryHistoryTraffic(fromUnix, toUnix int64) ([]TrafficBucketRo
 }
 
 func (m *Manager) QueryHistoryRequests(fromUnix, toUnix int64, platformID string) ([]RequestBucketRow, error) {
-	if err := m.prepareHistoryRead(time.Now()); err != nil {
+	m.historyMu.Lock()
+	defer m.historyMu.Unlock()
+	w, err := m.prepareHistoryRead()
+	if err != nil {
 		return nil, err
 	}
 	rows, err := m.repo.QueryRequests(fromUnix, toUnix, platformID)
@@ -60,7 +67,8 @@ func (m *Manager) QueryHistoryRequests(fromUnix, toUnix int64, platformID string
 		return nil, err
 	}
 
-	currentBucketStart, currentTotal, currentSuccess := m.bucket.SnapshotRequests(platformID)
+	snap := w.snapshot(platformID)
+	currentBucketStart, currentTotal, currentSuccess := w.start, snap.Requests, snap.SuccessRequests
 	if bucketInRangeUnix(currentBucketStart, fromUnix, toUnix) {
 		merged := false
 		for i := range rows {
@@ -89,7 +97,10 @@ func (m *Manager) QueryHistoryRequests(fromUnix, toUnix int64, platformID string
 }
 
 func (m *Manager) QueryHistoryAccessLatency(fromUnix, toUnix int64, platformID string) ([]AccessLatencyBucketRow, error) {
-	if err := m.prepareHistoryRead(time.Now()); err != nil {
+	m.historyMu.Lock()
+	defer m.historyMu.Unlock()
+	w, err := m.prepareHistoryRead()
+	if err != nil {
 		return nil, err
 	}
 	rows, err := m.repo.QueryAccessLatency(fromUnix, toUnix, platformID)
@@ -97,8 +108,8 @@ func (m *Manager) QueryHistoryAccessLatency(fromUnix, toUnix int64, platformID s
 		return nil, err
 	}
 
-	currentBucketStart := m.bucket.CurrentBucketStartUnix()
-	currentBuckets := m.currentAccessLatencyBuckets(platformID)
+	currentBucketStart := w.start
+	currentBuckets := w.snapshot(platformID).LatencyBuckets
 	if bucketInRangeUnix(currentBucketStart, fromUnix, toUnix) {
 		merged := false
 		for i := range rows {
@@ -123,7 +134,10 @@ func (m *Manager) QueryHistoryAccessLatency(fromUnix, toUnix int64, platformID s
 }
 
 func (m *Manager) QueryHistoryProbes(fromUnix, toUnix int64) ([]ProbeBucketRow, error) {
-	if err := m.prepareHistoryRead(time.Now()); err != nil {
+	m.historyMu.Lock()
+	defer m.historyMu.Unlock()
+	w, err := m.prepareHistoryRead()
+	if err != nil {
 		return nil, err
 	}
 	rows, err := m.repo.QueryProbes(fromUnix, toUnix)
@@ -131,7 +145,8 @@ func (m *Manager) QueryHistoryProbes(fromUnix, toUnix int64) ([]ProbeBucketRow, 
 		return nil, err
 	}
 
-	currentBucketStart, currentTotal := m.bucket.SnapshotProbes()
+	snap := w.snapshot("")
+	currentBucketStart, currentTotal := w.start, snap.ProbeEgress+snap.ProbeLatency
 	if bucketInRangeUnix(currentBucketStart, fromUnix, toUnix) {
 		merged := false
 		for i := range rows {
@@ -154,7 +169,10 @@ func (m *Manager) QueryHistoryProbes(fromUnix, toUnix int64) ([]ProbeBucketRow, 
 }
 
 func (m *Manager) QueryHistoryNodePool(fromUnix, toUnix int64) ([]NodePoolBucketRow, error) {
-	if err := m.prepareHistoryRead(time.Now()); err != nil {
+	m.historyMu.Lock()
+	defer m.historyMu.Unlock()
+	w, err := m.prepareHistoryRead()
+	if err != nil {
 		return nil, err
 	}
 	rows, err := m.repo.QueryNodePool(fromUnix, toUnix)
@@ -162,7 +180,7 @@ func (m *Manager) QueryHistoryNodePool(fromUnix, toUnix int64) ([]NodePoolBucket
 		return nil, err
 	}
 
-	currentBucketStart := m.bucket.CurrentBucketStartUnix()
+	currentBucketStart := w.start
 	if m.runtimeStats != nil && bucketInRangeUnix(currentBucketStart, fromUnix, toUnix) {
 		totalNodes := m.runtimeStats.TotalNodes()
 		healthyNodes := m.runtimeStats.HealthyNodes()
@@ -193,7 +211,10 @@ func (m *Manager) QueryHistoryNodePool(fromUnix, toUnix int64) ([]NodePoolBucket
 }
 
 func (m *Manager) QueryHistoryLeaseLifetime(fromUnix, toUnix int64, platformID string) ([]LeaseLifetimeBucketRow, error) {
-	if err := m.prepareHistoryRead(time.Now()); err != nil {
+	m.historyMu.Lock()
+	defer m.historyMu.Unlock()
+	w, err := m.prepareHistoryRead()
+	if err != nil {
 		return nil, err
 	}
 	rows, err := m.repo.QueryLeaseLifetime(fromUnix, toUnix, platformID)
@@ -201,7 +222,7 @@ func (m *Manager) QueryHistoryLeaseLifetime(fromUnix, toUnix int64, platformID s
 		return nil, err
 	}
 
-	currentBucketStart, samples := m.bucket.SnapshotLeaseLifetimeSamples(platformID)
+	currentBucketStart, samples := w.start, w.leaseSamples(platformID)
 	currentSampleCount := len(samples)
 	currentP1, currentP5, currentP50 := computePercentiles(samples)
 	if bucketInRangeUnix(currentBucketStart, fromUnix, toUnix) {
@@ -210,6 +231,7 @@ func (m *Manager) QueryHistoryLeaseLifetime(fromUnix, toUnix int64, platformID s
 			if rows[i].BucketStartUnix != currentBucketStart {
 				continue
 			}
+			rows[i].Incomplete = rows[i].Incomplete || w.incomplete.Load() || (rows[i].SampleCount > 0 && currentSampleCount > 0)
 			if rows[i].SampleCount == 0 && currentSampleCount > 0 {
 				rows[i].SampleCount = currentSampleCount
 				rows[i].P1Ms = currentP1
@@ -223,28 +245,15 @@ func (m *Manager) QueryHistoryLeaseLifetime(fromUnix, toUnix int64, platformID s
 			rows = append(rows, LeaseLifetimeBucketRow{
 				BucketStartUnix: currentBucketStart,
 				PlatformID:      platformID,
-				SampleCount:     currentSampleCount,
-				P1Ms:            currentP1,
-				P5Ms:            currentP5,
-				P50Ms:           currentP50,
+				SampleCount:     currentSampleCount, Incomplete: w.incomplete.Load(),
+				P1Ms:  currentP1,
+				P5Ms:  currentP5,
+				P50Ms: currentP50,
 			})
 			sort.Slice(rows, func(i, j int) bool { return rows[i].BucketStartUnix < rows[j].BucketStartUnix })
 		}
 	}
 	return rows, nil
-}
-
-func (m *Manager) currentAccessLatencyBuckets(platformID string) []int64 {
-	if platformID == "" {
-		snap := m.collector.Snapshot()
-		return append([]int64(nil), snap.LatencyBuckets...)
-	}
-	snap, ok := m.collector.PlatformSnapshot(platformID)
-	if !ok {
-		globalSnap := m.collector.Snapshot()
-		return make([]int64, len(globalSnap.LatencyBuckets))
-	}
-	return append([]int64(nil), snap.LatencyBuckets...)
 }
 
 func bucketInRangeUnix(bucketStartUnix, fromUnix, toUnix int64) bool {
@@ -269,11 +278,11 @@ func encodeLatencyBucketsJSON(buckets []int64) string {
 }
 
 func mergeLatencyBuckets(base, delta []int64) []int64 {
-	size := len(base)
-	if len(delta) > size {
-		size = len(delta)
+	// Never add counts across incompatible bucket layouts after a restart.
+	if len(base) > 0 && len(base) != len(delta) {
+		return base
 	}
-	out := make([]int64, size)
+	out := make([]int64, len(delta))
 	copy(out, base)
 	for i := range delta {
 		out[i] += delta[i]

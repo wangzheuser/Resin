@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Resinat/Resin/internal/metrics"
+	"github.com/Resinat/Resin/internal/routing"
 )
 
 // ---- shared time-range parsing ----
@@ -437,6 +438,7 @@ func HandleHistoryLeaseLifetime(mgr *metrics.Manager) http.Handler {
 				"bucket_start": bucketStart,
 				"bucket_end":   bucketEnd,
 				"sample_count": row.SampleCount,
+				"incomplete":   row.Incomplete,
 				"p1_ms":        row.P1Ms,
 				"p5_ms":        row.P5Ms,
 				"p50_ms":       row.P50Ms,
@@ -453,6 +455,18 @@ func HandleHistoryLeaseLifetime(mgr *metrics.Manager) http.Handler {
 // ========================================================================
 // Snapshot endpoints (realtime, no persistence)
 // ========================================================================
+
+func addEgressAgeStats(response map[string]any, stats metrics.RuntimeStatsProvider, platformID string) {
+	if provider, ok := stats.(interface {
+		EgressAgeStats(string) (int, int, int, int)
+	}); ok {
+		due, expired, only, rechecked := provider.EgressAgeStats(platformID)
+		response["egress_rechecked_nodes_15m"] = rechecked
+		response["egress_due_nodes"] = due
+		response["egress_expired_nodes"] = expired
+		response["egress_expired_only_ips"] = only
+	}
+}
 
 // HandleSnapshotNodePool handles GET /api/v1/metrics/snapshots/node-pool.
 func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
@@ -472,14 +486,36 @@ func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
 			"egress_ip_count":         stats.EgressIPCount(),
 			"healthy_egress_ip_count": stats.UniqueHealthyEgressIPCount(),
 		}
-		if targetStats, ok := stats.(interface {
-			TargetEgressCircuitStats() (int, uint64, uint64, uint64)
+		if provider, ok := stats.(interface {
+			InboundStats() (int, int, int, uint64)
 		}); ok {
-			open, attempts, successes, failures := targetStats.TargetEgressCircuitStats()
-			response["target_egress_circuit_open"] = open
-			response["route_failover_attempts"] = attempts
-			response["route_failover_successes"] = successes
-			response["route_failover_failures"] = failures
+			limit, current, peak, rejected := provider.InboundStats()
+			response["inbound_limit"] = limit
+			response["inbound_admitted_current"] = current
+			response["inbound_admitted_peak"] = peak
+			response["inbound_rejected_limit_total"] = rejected
+		}
+		addEgressAgeStats(response, stats, "")
+		depth, dropped, partial := mgr.LeaseSampleStats()
+		response["lease_sample_queue_depth"] = depth
+		response["lease_samples_dropped_total"] = dropped
+		response["lease_samples_incomplete"] = partial
+
+		response["tunnel_outcomes"] = mgr.TunnelOutcomes()
+		response["connect_phases"] = mgr.ConnectPhaseStats()
+		if targetStats, ok := stats.(interface {
+			TargetEgressCircuitStats() routing.TargetEgressStats
+		}); ok {
+			v := targetStats.TargetEgressCircuitStats()
+			response["target_egress_circuit_open"] = v.Open
+			response["route_failover_attempts"] = v.FailoverAttempts
+			response["route_failover_successes"] = v.FailoverSuccesses
+			response["route_failover_failures"] = v.FailoverFailures
+			response["route_failover_canceled"] = v.FailoverCanceled
+			response["no_ingress_shadow_windows"] = v.ShadowWindows
+			response["no_ingress_shadow_hits"] = v.ShadowHits
+			response["no_ingress_shadow_net_ok"] = v.ShadowNetOK
+			response["no_ingress_shadow_no_reply"] = v.ShadowNoIngress
 		}
 		WriteJSON(w, http.StatusOK, response)
 	})
@@ -504,12 +540,14 @@ func HandleSnapshotPlatformNodePool(mgr *metrics.Manager) http.Handler {
 			return
 		}
 		egressCount, _ := stats.PlatformEgressIPCount(platformID)
-		WriteJSON(w, http.StatusOK, map[string]any{
+		response := map[string]any{
 			"generated_at":        formatTimestamp(time.Now()),
 			"platform_id":         platformID,
 			"routable_node_count": routable,
 			"egress_ip_count":     egressCount,
-		})
+		}
+		addEgressAgeStats(response, stats, platformID)
+		WriteJSON(w, http.StatusOK, response)
 	})
 }
 

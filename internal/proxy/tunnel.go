@@ -23,6 +23,8 @@ import (
 )
 
 type tunnelDeps struct {
+	timings     *ConnectTimings
+	onRoute     func(routing.RouteResult)
 	router      *routing.Router
 	pool        outbound.PoolAccessor
 	health      HealthRecorder
@@ -46,12 +48,14 @@ type tunnelPrepareResult struct {
 }
 
 type tunnelRelayResult struct {
-	ingressBytes  int64
-	egressBytes   int64
-	netOK         bool
-	proxyErr      *ProxyError
-	upstreamStage string
-	upstreamErr   error
+	clientFault                bool
+	firstUpload, firstDownload PhaseTiming
+	ingressBytes               int64
+	egressBytes                int64
+	netOK                      bool
+	proxyErr                   *ProxyError
+	upstreamStage              string
+	upstreamErr                error
 }
 
 type tunnelPumpOptions struct {
@@ -81,6 +85,8 @@ func normalizeTunnelPumpOptions(opts tunnelPumpOptions) tunnelPumpOptions {
 }
 
 type tunnelActivityConn struct {
+	firstRead, firstWrite time.Time
+	writeFailed           bool
 	net.Conn
 	lastActivity *atomic.Int64
 }
@@ -93,15 +99,26 @@ func newTunnelActivityConn(conn net.Conn, activity *atomic.Int64) *tunnelActivit
 func (c *tunnelActivityConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
-		c.lastActivity.Store(time.Now().UnixNano())
+		now := time.Now()
+		if c.firstRead.IsZero() {
+			c.firstRead = now
+		}
+		c.lastActivity.Store(now.UnixNano())
 	}
 	return n, err
 }
 
 func (c *tunnelActivityConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
+	if err != nil || n < len(p) {
+		c.writeFailed = true
+	}
 	if n > 0 {
-		c.lastActivity.Store(time.Now().UnixNano())
+		now := time.Now()
+		if c.firstWrite.IsZero() {
+			c.firstWrite = now
+		}
+		c.lastActivity.Store(now.UnixNano())
 	}
 	return n, err
 }
@@ -115,12 +132,16 @@ func (c *tunnelActivityConn) CloseRead() error {
 }
 
 type tunnelActivityReader struct {
+	readFailed bool
 	io.Reader
 	lastActivity *atomic.Int64
 }
 
-func (r tunnelActivityReader) Read(p []byte) (int, error) {
+func (r *tunnelActivityReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
+	if err != nil && !isBenignTunnelCopyError(err) {
+		r.readFailed = true
+	}
 	if n > 0 {
 		r.lastActivity.Store(time.Now().UnixNano())
 	}
@@ -149,6 +170,7 @@ func prepareConnectTunnel(
 	var initialUpstreamErr error
 	var routed routedOutbound
 	for attempt := 0; attempt < 2; attempt++ {
+		start := time.Now()
 		var routeErr *ProxyError
 		if attempt == 0 {
 			routed, routeErr = resolveRoutedOutbound(deps.router, deps.pool, platformName, account, target)
@@ -161,6 +183,9 @@ func prepareConnectTunnel(
 				target,
 				excludedEgressIPs,
 			)
+		}
+		if deps.timings != nil {
+			deps.timings[PhaseRoute].add(time.Since(start))
 		}
 		if routeErr != nil {
 			if attempt > 0 {
@@ -180,6 +205,9 @@ func prepareConnectTunnel(
 			initialRoute = routed.Route
 		}
 
+		if deps.onRoute != nil {
+			deps.onRoute(routed.Route)
+		}
 		domain := netutil.ExtractDomain(target)
 		if deps.health != nil {
 			go deps.health.RecordLatency(routed.Route.NodeHash, domain, nil)
@@ -189,13 +217,21 @@ func prepareConnectTunnel(
 		if attempt == 0 {
 			attemptCtx, attemptCancel = context.WithTimeout(ctx, connectAttemptBudget)
 		}
+		start = time.Now()
 		rawConn, err := routed.Outbound.DialContext(attemptCtx, "tcp", M.ParseSocksaddr(target))
+		if deps.timings != nil {
+			deps.timings[PhaseDialFirst+attempt].add(time.Since(start))
+		}
 		if err == nil {
 			if earlyConn, ok := common.Cast[N.EarlyConn](rawConn); ok && earlyConn.NeedHandshake() {
 				// Protocol handshakes may block in Write after DialContext has
 				// returned. Keep the setup deadline active through this phase.
 				stop := context.AfterFunc(attemptCtx, func() { _ = rawConn.Close() })
+				start = time.Now()
 				_, err = rawConn.Write(nil)
+				if deps.timings != nil {
+					deps.timings[PhaseHandshake].add(time.Since(start))
+				}
 				if !stop() {
 					err = attemptCtx.Err()
 				}
@@ -211,6 +247,9 @@ func prepareConnectTunnel(
 			}
 			proxyErr := classifyConnectError(err)
 			if proxyErr == nil {
+				if attempt > 0 {
+					deps.router.RecordFailoverCanceled()
+				}
 				return tunnelPrepareResult{route: routed.Route, canceled: true}
 			}
 			detail := summarizeUpstreamError(err)
@@ -400,7 +439,7 @@ func pumpPreparedTunnelReader(
 	activity.Store(now.UnixNano())
 	clientActivity := newTunnelActivityConn(clientConn, &activity)
 	upstreamActivity := newTunnelActivityConn(session.upstreamConn, &activity)
-	clientReader := tunnelActivityReader{Reader: clientToUpstream, lastActivity: clientActivity.lastActivity}
+	clientReader := &tunnelActivityReader{Reader: clientToUpstream, lastActivity: clientActivity.lastActivity}
 	// Both sides share one activity timestamp so traffic in either direction
 	// keeps the tunnel alive.
 	lastActivity := &activity
@@ -464,7 +503,7 @@ func pumpPreparedTunnelReader(
 	// A client-side TCP reset after the upstream response has already started is
 	// a shutdown artifact, not an upstream failure. This commonly happens when a
 	// tunnel client exits immediately after consuming the response.
-	if !egressErrBenign && ingressResult.n > 0 && isClientReadResetError(egressResult.err) {
+	if !egressErrBenign && clientReader.readFailed && ingressResult.n > 0 && isClientReadResetError(egressResult.err) {
 		egressErrBenign = true
 	}
 
@@ -472,6 +511,12 @@ func pumpPreparedTunnelReader(
 		ingressBytes: ingressResult.n,
 		egressBytes:  egressResult.n,
 		netOK:        true,
+	}
+	if !upstreamActivity.firstWrite.IsZero() {
+		result.firstUpload.add(upstreamActivity.firstWrite.Sub(now))
+	}
+	if !upstreamActivity.firstRead.IsZero() {
+		result.firstDownload.add(upstreamActivity.firstRead.Sub(now))
 	}
 	select {
 	case timeoutStage := <-timeoutCh:
@@ -485,11 +530,13 @@ func pumpPreparedTunnelReader(
 	case !ingressErrBenign:
 		result.netOK = false
 		result.proxyErr = ErrUpstreamRequestFailed
+		result.clientFault = clientActivity.writeFailed
 		result.upstreamStage = "connect_upstream_to_client_copy"
 		result.upstreamErr = ingressResult.err
 	case !egressErrBenign:
 		result.netOK = false
 		result.proxyErr = ErrUpstreamRequestFailed
+		result.clientFault = clientReader.readFailed
 		result.upstreamStage = "connect_client_to_upstream_copy"
 		result.upstreamErr = egressResult.err
 	case opts.requireBidirectionalTraffic && (ingressResult.n == 0 || egressResult.n == 0):
@@ -529,4 +576,51 @@ func makeTunnelClientReader(clientConn net.Conn, buffered *bufio.Reader) (io.Rea
 		return nil, err
 	}
 	return io.MultiReader(bytes.NewReader(prefetched), clientConn), nil
+}
+
+// Report the transport result verbatim. A policy close or an ambiguous
+// one-way transfer must neither open nor reset a node/target circuit.
+func (l *requestLifecycle) finishTunnel(session *preparedTunnel, relay tunnelRelayResult) {
+	l.addIngressBytes(relay.ingressBytes)
+	l.addEgressBytes(relay.egressBytes)
+	if relay.proxyErr != nil {
+		l.setProxyError(relay.proxyErr)
+		l.setUpstreamError(relay.upstreamStage, relay.upstreamErr)
+	}
+	l.setNetOK(relay.netOK)
+	if timings := l.finished.ConnectTimings; timings != nil {
+		timings[PhaseFirstUpload] = relay.firstUpload
+		timings[PhaseFirstDownload] = relay.firstDownload
+	}
+	if relay.clientFault {
+		l.finished.TunnelOutcome = "client_close"
+		return
+	}
+	both := relay.ingressBytes > 0 && relay.egressBytes > 0
+	switch relay.upstreamStage {
+	case "connect_idle_timeout", "connect_max_lifetime":
+		if both {
+			l.finished.TunnelOutcome = "policy_close"
+		}
+		return
+	case "connect_no_ingress_traffic", "connect_no_egress_traffic", "connect_zero_traffic", "connect_client_prefetch_drain":
+		return
+	}
+	if relay.netOK {
+		if both {
+			l.finished.TunnelOutcome = "bidirectional"
+			session.recordResult(true, "", false)
+		} else {
+			l.finished.TunnelOutcome = "one_way"
+			// SOCKS5 supports successful unidirectional transfers.
+			if l.finished.ProxyType == ProxyTypeSocks5Forward && (relay.ingressBytes > 0 || relay.egressBytes > 0) {
+				session.recordResult(true, "", false)
+			}
+		}
+		return
+	}
+	detail := summarizeUpstreamError(relay.upstreamErr)
+	if shouldRecordTargetEgressFailure(detail) {
+		session.recordResult(false, detail.Kind, true)
+	}
 }

@@ -2,22 +2,9 @@ package metrics
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
-
-// BucketAggregator accumulates metrics within time buckets aligned to
-// RESIN_METRIC_BUCKET_SECONDS boundaries. Thread-safe.
-type BucketAggregator struct {
-	mu            sync.Mutex
-	bucketSeconds int64
-
-	// Current bucket state (accumulated since last flush).
-	currentStart int64 // bucket_start_unix
-	traffic      trafficAccum
-	requests     map[string]*requestAccum // platformID -> accum
-	probes       probeAccum
-	leaseLife    map[string]*leaseLifeAccum // platformID -> accum
-}
 
 type trafficAccum struct {
 	IngressBytes int64
@@ -51,208 +38,131 @@ type BucketFlushData struct {
 	Probes probeAccum
 
 	// Lease lifetime samples per platform.
-	LeaseLifetimes map[string]*leaseLifeAccum
+	LeaseLifetimes  map[string]*leaseLifeAccum
+	LeaseIncomplete bool
 }
 
-// NewBucketAggregator creates an aggregator with the given bucket width.
-func NewBucketAggregator(bucketSeconds int) *BucketAggregator {
-	if bucketSeconds <= 0 {
-		bucketSeconds = 300 // 5 min default
+// Writers hold a reference only through the counter update, never through I/O.
+// The queue belongs to the window so late draining cannot move an expiry.
+type metricWindow struct {
+	start      int64
+	writers    atomic.Int64
+	counts     *Collector
+	queue      chan leaseLifetimeSample
+	mu         sync.Mutex
+	leases     map[string]*leaseLifeAccum
+	samples    int
+	incomplete atomic.Bool
+}
+
+const maxLeaseSamplesPerBucket = 262144 // 2 MiB of raw int64 values before slice growth.
+
+func (m *Manager) newWindow(start int64) *metricWindow {
+	return &metricWindow{
+		start:  start,
+		counts: NewCollector(m.collector.global.latencyBinMs, m.collector.global.latencyOverMs),
+		queue:  make(chan leaseLifetimeSample, leaseSampleQueueSize),
+		leases: make(map[string]*leaseLifeAccum),
 	}
-	now := time.Now().Unix()
-	start := (now / int64(bucketSeconds)) * int64(bucketSeconds)
-	return &BucketAggregator{
-		bucketSeconds: int64(bucketSeconds),
-		currentStart:  start,
-		requests:      make(map[string]*requestAccum),
-		leaseLife:     make(map[string]*leaseLifeAccum),
-	}
 }
 
-// AddTraffic records traffic delta into the current bucket.
-func (b *BucketAggregator) AddTraffic(ingress, egress int64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	b.traffic.IngressBytes += ingress
-	b.traffic.EgressBytes += egress
-}
-
-// SnapshotTraffic returns the current bucket's global traffic.
-func (b *BucketAggregator) SnapshotTraffic() (bucketStartUnix, ingressBytes, egressBytes int64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.currentStart, b.traffic.IngressBytes, b.traffic.EgressBytes
-}
-
-// CurrentBucketStartUnix returns the current in-progress bucket start timestamp.
-func (b *BucketAggregator) CurrentBucketStartUnix() int64 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.currentStart
-}
-
-// SnapshotRequests returns the current bucket's request counters for a scope.
-// platformID="" means global scope.
-func (b *BucketAggregator) SnapshotRequests(platformID string) (bucketStartUnix, total, success int64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	acc, exists := b.requests[platformID]
-	if !exists {
-		return b.currentStart, 0, 0
-	}
-	return b.currentStart, acc.Total, acc.Success
-}
-
-// AddRequestCounts records aggregated request counts into the current bucket.
-func (b *BucketAggregator) AddRequestCounts(platformID string, total, success int64) {
-	if total <= 0 {
+func (m *Manager) rotate(now time.Time) {
+	sec := now.Unix()
+	width := int64(m.bucketSeconds)
+	w := m.current.Load()
+	if sec < w.start+width {
 		return
 	}
-	if success < 0 {
-		success = 0
-	}
-	if success > total {
-		success = total
-	}
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	g := b.getRequest("")
-	g.Total += total
-	g.Success += success
-
-	if platformID != "" {
-		p := b.getRequest(platformID)
-		p.Total += total
-		p.Success += success
+	m.rotateMu.Lock()
+	defer m.rotateMu.Unlock()
+	w = m.current.Load()
+	if sec >= w.start+width {
+		m.retired = append(m.retired, w)
+		w = m.newWindow(sec / width * width)
+		m.current.Store(w)
 	}
 }
 
-// AddProbeCount records aggregated probe attempts.
-func (b *BucketAggregator) AddProbeCount(total int64) {
-	if total <= 0 {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.probes.Total += total
-}
-
-// SnapshotProbes returns the current bucket's global probe count.
-func (b *BucketAggregator) SnapshotProbes() (bucketStartUnix, total int64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.currentStart, b.probes.Total
-}
-
-// AddLeaseLifetime records a lease lifetime sample on removal/expiry.
-func (b *BucketAggregator) AddLeaseLifetime(platformID string, lifetimeNs int64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	acc, ok := b.leaseLife[platformID]
-	if !ok {
-		acc = &leaseLifeAccum{}
-		b.leaseLife[platformID] = acc
-	}
-	acc.Samples = append(acc.Samples, lifetimeNs)
-}
-
-// SnapshotLeaseLifetimeSamples returns a copy of current bucket lease lifetime
-// samples for a platform.
-func (b *BucketAggregator) SnapshotLeaseLifetimeSamples(platformID string) (bucketStartUnix int64, samples []int64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	acc, ok := b.leaseLife[platformID]
-	if !ok || len(acc.Samples) == 0 {
-		return b.currentStart, nil
-	}
-	out := make([]int64, len(acc.Samples))
-	copy(out, acc.Samples)
-	return b.currentStart, out
-}
-
-// MaybeFlush checks if the current time has moved past the current bucket boundary.
-// If so, returns the accumulated data and resets the current bucket. Otherwise returns nil.
-func (b *BucketAggregator) MaybeFlush(now time.Time) *BucketFlushData {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	nowUnix := now.Unix()
-	currentEnd := b.currentStart + b.bucketSeconds
-	if nowUnix < currentEnd {
-		return nil // still within current bucket
-	}
-
-	// Emit current bucket.
-	data := &BucketFlushData{
-		BucketStartUnix: b.currentStart,
-		Traffic:         b.traffic,
-		Requests:        make(map[string]requestAccum, len(b.requests)),
-		Probes:          b.probes,
-		LeaseLifetimes:  b.leaseLife,
-	}
-	for k, v := range b.requests {
-		data.Requests[k] = *v
-	}
-
-	// Reset for next bucket.
-	newStart := (nowUnix / b.bucketSeconds) * b.bucketSeconds
-	b.currentStart = newStart
-	b.traffic = trafficAccum{}
-	b.requests = make(map[string]*requestAccum)
-	b.probes = probeAccum{}
-	b.leaseLife = make(map[string]*leaseLifeAccum)
-
-	return data
-}
-
-// ForceFlush returns accumulated data for the current bucket (regardless of boundary)
-// and resets. Used during shutdown.
-func (b *BucketAggregator) ForceFlush() *BucketFlushData {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	empty := b.traffic.IngressBytes == 0 && b.traffic.EgressBytes == 0
-	if empty {
-		for range b.requests {
-			empty = false
-			break
+func (m *Manager) beginEvent() *metricWindow {
+	for {
+		w := m.current.Load()
+		w.writers.Add(1)
+		if w == m.current.Load() {
+			now := m.now()
+			if now.Unix() < w.start+int64(m.bucketSeconds) {
+				return w
+			}
+			w.writers.Add(-1)
+			m.rotate(now)
+		} else {
+			w.writers.Add(-1)
 		}
 	}
-	if empty && b.probes.Total == 0 && len(b.leaseLife) == 0 {
-		return nil
-	}
-
-	data := &BucketFlushData{
-		BucketStartUnix: b.currentStart,
-		Traffic:         b.traffic,
-		Requests:        make(map[string]requestAccum, len(b.requests)),
-		Probes:          b.probes,
-		LeaseLifetimes:  b.leaseLife,
-	}
-	for k, v := range b.requests {
-		data.Requests[k] = *v
-	}
-
-	b.traffic = trafficAccum{}
-	b.requests = make(map[string]*requestAccum)
-	b.probes = probeAccum{}
-	b.leaseLife = make(map[string]*leaseLifeAccum)
-
-	return data
 }
 
-func (b *BucketAggregator) getRequest(key string) *requestAccum {
-	r, ok := b.requests[key]
-	if !ok {
-		r = &requestAccum{}
-		b.requests[key] = r
+func (m *Manager) dropLease(w *metricWindow) {
+	w.incomplete.Store(true)
+	m.droppedLeaseSamples.Add(1)
+}
+
+// Limit work to the current backlog even under continuous production.
+func (m *Manager) drainLeases(w *metricWindow) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for range len(w.queue) {
+		sample := <-w.queue
+		if w.samples >= maxLeaseSamplesPerBucket {
+			m.dropLease(w)
+			continue
+		}
+		acc := w.leases[sample.PlatformID]
+		if acc == nil {
+			acc = &leaseLifeAccum{}
+			w.leases[sample.PlatformID] = acc
+		}
+		acc.Samples = append(acc.Samples, sample.LifetimeNs)
+		w.samples++
 	}
-	return r
+}
+
+func (w *metricWindow) leaseSamples(id string) []int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if acc := w.leases[id]; acc != nil {
+		return append([]int64(nil), acc.Samples...)
+	}
+	return nil
+}
+
+func (w *metricWindow) snapshot(id string) CountersSnapshot {
+	if id == "" {
+		return w.counts.Snapshot()
+	}
+	if snap, ok := w.counts.PlatformSnapshot(id); ok {
+		return snap
+	}
+	return CountersSnapshot{LatencyBuckets: make([]int64, len(w.counts.global.latencyBuckets))}
+}
+
+func (m *Manager) seal(w *metricWindow, force bool) {
+	m.drainLeases(w)
+	snap := w.counts.Snapshot()
+	totalProbes := snap.ProbeEgress + snap.ProbeLatency
+	if force && snap.IngressBytes == 0 && snap.EgressBytes == 0 && snap.Requests == 0 && totalProbes == 0 && w.samples == 0 {
+		return
+	}
+	data := &BucketFlushData{
+		BucketStartUnix: w.start, Traffic: trafficAccum{snap.IngressBytes, snap.EgressBytes},
+		Probes: probeAccum{totalProbes}, Requests: map[string]requestAccum{"": {snap.Requests, snap.SuccessRequests}},
+		LeaseLifetimes: w.leases, LeaseIncomplete: w.incomplete.Load(),
+	}
+	task := &persistTask{Bucket: data, GlobalLatency: snap.LatencyBuckets, PlatformLatency: make(map[string][]int64)}
+	for id, s := range w.counts.PlatformSnapshots() {
+		data.Requests[id] = requestAccum{s.Requests, s.SuccessRequests}
+		task.PlatformLatency[id] = s.LatencyBuckets
+	}
+	if m.runtimeStats != nil {
+		task.NodePool = &nodePoolSnapshot{m.runtimeStats.TotalNodes(), m.runtimeStats.HealthyNodes(), m.runtimeStats.EgressIPCount()}
+	}
+	m.enqueuePersistTask(task)
 }

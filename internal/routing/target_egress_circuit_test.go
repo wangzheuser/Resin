@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Resinat/Resin/internal/model"
+	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/platform"
 )
 
@@ -24,26 +25,26 @@ func TestTargetEgressCircuitTracksDomainAndExpires(t *testing.T) {
 	if !tracker.recordFailure("plat", ip, "https://llm.atxp.ai/v1", "eof") {
 		t.Fatal("second failure inside the window must open the circuit")
 	}
-	if !tracker.isOpen("plat", ip, "llm.atxp.ai:443") {
+	if !tracker.isOpenDomain("plat", ip, netutil.ExtractDomain("llm.atxp.ai:443")) {
 		t.Fatal("ATXP circuit should be open")
 	}
-	if tracker.isOpen("plat", ip, "api.example.com:443") {
+	if tracker.isOpenDomain("plat", ip, netutil.ExtractDomain("api.example.com:443")) {
 		t.Fatal("another target domain must remain available")
 	}
 
 	tracker.recordSuccess("plat", ip, "api.example.com:443")
-	if !tracker.isOpen("plat", ip, "llm.atxp.ai:443") {
+	if !tracker.isOpenDomain("plat", ip, netutil.ExtractDomain("llm.atxp.ai:443")) {
 		t.Fatal("success for another domain must not reset ATXP")
 	}
 	tracker.recordSuccess("plat", ip, "llm.atxp.ai:443")
-	if tracker.isOpen("plat", ip, "llm.atxp.ai:443") {
+	if tracker.isOpenDomain("plat", ip, netutil.ExtractDomain("llm.atxp.ai:443")) {
 		t.Fatal("success for the same domain must reset its circuit")
 	}
 
 	tracker.recordFailure("plat", ip, "llm.atxp.ai:443", "timeout")
 	tracker.recordFailure("plat", ip, "llm.atxp.ai:443", "timeout")
 	now = now.Add(targetEgressOpenDuration + time.Second)
-	if tracker.isOpen("plat", ip, "llm.atxp.ai:443") {
+	if tracker.isOpenDomain("plat", ip, netutil.ExtractDomain("llm.atxp.ai:443")) {
 		t.Fatal("expired circuit must be selectable again")
 	}
 }
@@ -162,4 +163,57 @@ func newTestPlatform(id, name string) *platform.Platform {
 	plat := platform.NewPlatform(id, name, nil, nil)
 	plat.StickyTTLNs = int64(time.Hour)
 	return plat
+}
+
+func TestTargetEgressShadowDoesNotChangeRouting(t *testing.T) {
+	now := time.Unix(5000, 0)
+	tracker := newTargetEgressCircuitTracker(func() time.Time { return now }, 2)
+	r := &Router{targetEgress: tracker}
+	route := RouteResult{PlatformID: "a", EgressIP: netip.MustParseAddr("203.0.113.1")}
+	fail := func() {
+		r.BeginConnectObservation(route, "example.com:443", now).Finish(false, false, true)
+		now = now.Add(10 * time.Second)
+	}
+	for range 4 {
+		fail()
+	}
+	r.BeginConnectObservation(route, "example.com", now).Finish(true, true, false)
+	for range 4 {
+		fail()
+	}
+	if r.TargetEgressStats().ShadowWindows != 0 {
+		t.Fatal("success did not reset observations")
+	}
+	fail()
+	r.BeginConnectObservation(route, "other.test", now).Finish(true, true, false)
+	alt := route
+	alt.PlatformID = "b"
+	r.BeginConnectObservation(alt, "example.com", now).Finish(true, true, false)
+	r.BeginConnectObservation(route, "example.com", now).Finish(true, true, false)
+	fail()
+	s := r.TargetEgressStats()
+	if s.ShadowWindows != 1 || s.ShadowHits != 2 || s.ShadowNetOK != 1 || s.ShadowNoIngress != 1 || s.Open != 0 || tracker.isOpenDomain("a", route.EgressIP, "example.com") {
+		t.Fatalf("stats %+v", s)
+	}
+	late := r.BeginConnectObservation(route, "example.com", now)
+	now = now.Add(3 * time.Minute)
+	fail()
+	if got := r.TargetEgressStats().ShadowHits; got != 2 {
+		t.Fatal(got)
+	}
+	late.Finish(true, true, false)
+	if s := r.TargetEgressStats(); s.ShadowHits != 3 || s.ShadowNetOK != 2 {
+		t.Fatalf("lost late completion: %+v", s)
+	}
+	fail()
+	now = now.Add(11 * time.Minute)
+	r.TargetEgressStats()
+	if len(tracker.shadow) != 0 {
+		t.Fatal("expired observations retained")
+	}
+	r.RecordRouteFailover(nil)
+	r.RecordFailoverCanceled()
+	if s := r.TargetEgressStats(); s.FailoverAttempts != s.FailoverCanceled || s.FailoverCanceled != 1 {
+		t.Fatalf("bad retry totals: %+v", s)
+	}
 }

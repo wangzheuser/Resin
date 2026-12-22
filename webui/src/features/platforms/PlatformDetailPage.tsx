@@ -2,7 +2,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, ArrowLeft, Info, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { useNavigate, useParams } from "react-router-dom";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
@@ -77,7 +77,10 @@ export function PlatformDetailPage() {
     resolver: zodResolver(platformFormSchema),
     defaultValues: defaultPlatformFormValues,
   });
-  const detailEmptyAccountBehavior = editForm.watch("reverse_proxy_empty_account_behavior");
+  const [detailEmptyAccountBehavior, allocationPolicy] = useWatch({
+    control: editForm.control,
+    name: ["reverse_proxy_empty_account_behavior", "allocation_policy"],
+  });
 
   useEffect(() => {
     if (!platform) {
@@ -404,7 +407,7 @@ export function PlatformDetailPage() {
                       ))}
                     </Select>
                     <p id="detail-edit-policy-hint" className="muted" style={{ marginTop: 4, fontSize: 12 }}>
-                      {t(allocationPolicyHint[editForm.watch("allocation_policy")])}
+                      {t(allocationPolicyHint[allocationPolicy])}
                     </p>
                   </div>
 

@@ -200,7 +200,7 @@ func TestCompareLatencies_ComparableTargetDomain(t *testing.T) {
 	pool.addEntry(h2, e2)
 
 	lat1, lat2 := compareLatencies(
-		h1, h2, pool,
+		e1, e2,
 		"example.com",
 		[]string{"cloudflare.com"},
 		10*time.Minute,
@@ -223,7 +223,7 @@ func TestCompareLatencies_IncomparableFallsBackToZero(t *testing.T) {
 	pool.addEntry(h2, e2)
 
 	lat1, lat2 := compareLatencies(
-		h1, h2, pool,
+		e1, e2,
 		"example.com",
 		nil, // no authority fallback for this matrix case
 		10*time.Minute,

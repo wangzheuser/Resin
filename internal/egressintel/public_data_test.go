@@ -88,3 +88,21 @@ func TestPublicFeedKeepsSnapshotOnFailure(t *testing.T) {
 		t.Fatal("last good snapshot was not restored")
 	}
 }
+
+func TestPublicFeedRejectsExpiredBuildAndBadChecksum(t *testing.T) {
+	old := time.Now().UTC().Add(-90 * 24 * time.Hour)
+	raw := fmt.Sprintf(`{"creationTime":%q,"prefixes":[{"ipv4Prefix":"8.8.8.0/24"},{"ipv6Prefix":"2001:4860::/32"}]}`, old.Format(time.RFC3339))
+	d := NewPublicData(t.TempDir(), testPublicDownload(func(context.Context, string) ([]byte, error) { return []byte(raw), nil }))
+	for _, tc := range []struct {
+		i    int
+		want string
+	}{{2, "stale"}, {0, "checksum"}} {
+		err := d.update(context.Background(), publicFeeds[tc.i])
+		if err == nil || publicFailureKind(err) != tc.want {
+			t.Fatalf("want %s got %v", tc.want, err)
+		}
+	}
+	if len(d.snapshots) != 0 {
+		t.Fatal("invalid data published")
+	}
+}

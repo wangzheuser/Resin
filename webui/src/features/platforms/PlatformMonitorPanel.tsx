@@ -178,7 +178,7 @@ function formatLeaseDuration(value: number): string {
   return `${seconds} 秒`;
 }
 
-function formatClock(iso: string): string {
+function formatClock(iso: string, locale = numberLocale()): string {
   if (!iso) {
     return "--";
   }
@@ -186,7 +186,7 @@ function formatClock(iso: string): string {
   if (Number.isNaN(date.getTime())) {
     return "--";
   }
-  return new Intl.DateTimeFormat(numberLocale(), {
+  return new Intl.DateTimeFormat(locale, {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
@@ -377,6 +377,7 @@ function normalizeHistoryLeaseLifetimeResponse(raw: HistoryLeaseLifetimeResponse
         bucket_start: toString(item.bucket_start),
         bucket_end: toString(item.bucket_end),
         sample_count: toNumber(item.sample_count),
+        incomplete: item.incomplete === true,
         p1_ms: toNumber(item.p1_ms),
         p5_ms: toNumber(item.p5_ms),
         p50_ms: toNumber(item.p50_ms),
@@ -387,6 +388,7 @@ function normalizeHistoryLeaseLifetimeResponse(raw: HistoryLeaseLifetimeResponse
 
 function normalizePlatformNodePoolSnapshot(raw: SnapshotPlatformNodePool): SnapshotPlatformNodePool {
   return {
+    ...raw,
     generated_at: toString(raw.generated_at),
     platform_id: toString(raw.platform_id),
     routable_node_count: toNumber(raw.routable_node_count),
@@ -465,7 +467,7 @@ async function fetchPlatformSnapshotNodeLatency(platformId: string): Promise<Sna
 
 type TrendTooltipContentProps = {
   active?: boolean;
-  payload?: any[];
+  payload?: readonly { dataKey?: unknown; value?: unknown }[];
   label?: string;
   lines: TrendLineDefinition[];
   valueFormatter: (value: number) => string;
@@ -500,14 +502,17 @@ function TrendTooltipContent({ active, payload, label, lines, valueFormatter }: 
   );
 }
 
-function HistogramTooltipContent({ active, payload }: any) {
+function HistogramTooltipContent({ active, payload }: {
+  active?: boolean;
+  payload?: readonly { value?: unknown; payload?: HistogramBarPoint }[];
+}) {
   const { t } = useI18n();
 
   if (!active || !payload?.length) {
     return null;
   }
 
-  const point = payload[0]?.payload as HistogramBarPoint | undefined;
+  const point = payload[0]?.payload;
   const count = Number(payload[0]?.value ?? point?.count ?? 0);
   const safeCount = Number.isFinite(count) ? count : 0;
   const lowerBound = typeof point?.lower_ms === "number" && Number.isFinite(point.lower_ms) ? point.lower_ms : 0;
@@ -794,14 +799,14 @@ export function PlatformMonitorPanel({ platform }: { platform: Platform }) {
 
   const leaseTrendData = useMemo(() => {
     return downsampleArray(sortedRealtimeItems, MAX_TREND_POINTS).map((item) => ({
-      label: formatClock(item.ts),
+      label: formatClock(item.ts, locale),
       active_leases: item.active_leases,
     }));
   }, [sortedRealtimeItems, locale]);
 
   const requestTrendData = useMemo(() => {
     return downsampleArray(sortedRequestsItems, MAX_TREND_POINTS).map((item) => ({
-      label: formatClock(item.bucket_start),
+      label: formatClock(item.bucket_start, locale),
       total_requests: item.total_requests,
       success_requests: item.success_requests,
     }));
@@ -809,7 +814,7 @@ export function PlatformMonitorPanel({ platform }: { platform: Platform }) {
 
   const leaseLifetimeTrendData = useMemo(() => {
     return downsampleArray(sortedLeaseLifetimeItems, MAX_TREND_POINTS).map((item) => ({
-      label: formatClock(item.bucket_start),
+      label: formatClock(item.bucket_start, locale),
       p1_ms: item.p1_ms,
       p5_ms: item.p5_ms,
       p50_ms: item.p50_ms,
@@ -937,6 +942,9 @@ export function PlatformMonitorPanel({ platform }: { platform: Platform }) {
           <div className="dashboard-panel-header">
             <h3>{t("租约存活分位趋势")}</h3>
             <p>P1 / P5 / P50</p>
+            {leaseLifetimeItems.some((item) => item.incomplete) && (
+              <p role="status">{t("选定时段有不完整的租约样本，分位数仅供参考。")}</p>
+            )}
           </div>
           <TrendLineChart
             data={leaseLifetimeTrendData}
@@ -965,6 +973,8 @@ export function PlatformMonitorPanel({ platform }: { platform: Platform }) {
             <div>
               <span>{t("出口 IP 数")}</span>
               <p>{formatCount(snapshotNodePool?.egress_ip_count ?? 0)}</p>
+              <span>{t("近 15 分钟补测成功节点")} {snapshotNodePool?.egress_rechecked_nodes_15m == null ? t("未提供") : formatCount(snapshotNodePool.egress_rechecked_nodes_15m)}</span>
+              <span>{t("仅有过期样本的出口")} {snapshotNodePool?.egress_expired_only_ips == null ? t("未提供") : formatCount(snapshotNodePool.egress_expired_only_ips)}</span>
             </div>
             <div>
               <span>{t("延迟样本数")}</span>

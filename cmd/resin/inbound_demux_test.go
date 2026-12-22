@@ -803,32 +803,37 @@ func TestConnChannelListener_CloseRejectsQueuedConnAndFutureEnqueue(t *testing.T
 }
 
 func TestInboundDemuxServer_EnforcesActiveConnectionLimit(t *testing.T) {
-	demux := newInboundDemuxServer(nil, nil)
-	demux.SetMaxActiveConns(2)
-
-	if !demux.tryStartConnWorker() || !demux.tryStartConnWorker() {
-		t.Fatal("expected the first two workers to be admitted")
+	d := newInboundDemuxServer(nil, nil)
+	d.SetMaxActiveConns(256)
+	for i := 0; i < 320; i++ {
+		c, peer := net.Pipe()
+		peer.Close()
+		if d.tryStartConnWorker(c) != (i < 256) {
+			t.Fatalf("unexpected admission at %d", i)
+		}
+		if i < 256 {
+			d.workerWG.Done()
+		} else {
+			c.Close()
+		}
 	}
-	if demux.tryStartConnWorker() {
-		t.Fatal("expected workers above the active connection limit to be rejected")
+	if limit, cur, peak, rejected := d.admissionStats(); limit != 256 || cur != 256 || peak != 256 || rejected != 64 {
+		t.Fatalf("got %d/%d/%d/%d", limit, cur, peak, rejected)
 	}
-	demux.mu.Lock()
-	demux.activeWorkers = 0
-	demux.mu.Unlock()
-	demux.workerWG.Done()
-	demux.workerWG.Done()
-	if !demux.tryStartConnWorker() {
-		t.Fatal("expected a worker after an admitted connection completes")
+	d.closeSniffConns()
+	d.closeActiveConns()
+	if _, cur, _, _ := d.admissionStats(); cur != 0 {
+		t.Fatal("leaked slots")
 	}
-	demux.workerWG.Done()
 }
 
 func TestInboundDemux_TryStartConnWorkerStopsOnceShutdownBegins(t *testing.T) {
-	demux := &inboundDemuxServer{}
-	if !demux.tryStartConnWorker() {
+	demux := newInboundDemuxServer(nil, nil)
+	c, peer := net.Pipe()
+	defer peer.Close()
+	if !demux.tryStartConnWorker(c) {
 		t.Fatal("expected initial worker registration to succeed")
 	}
-
 	shutdownDone := make(chan error, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -842,7 +847,7 @@ func TestInboundDemux_TryStartConnWorkerStopsOnceShutdownBegins(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 
-	if demux.tryStartConnWorker() {
+	if demux.tryStartConnWorker(c) {
 		t.Fatal("should reject new worker registration after shutdown begins")
 	}
 
@@ -855,5 +860,73 @@ func TestInboundDemux_TryStartConnWorkerStopsOnceShutdownBegins(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for shutdown after worker completion")
+	}
+}
+
+type holdingSOCKS struct{}
+
+func (holdingSOCKS) ServeConnContext(ctx context.Context, c net.Conn) {
+	defer c.Close()
+	c.Write([]byte{5})
+	io.Copy(io.Discard, c)
+}
+
+func TestInboundDemuxTwoSOCKSSlots(t *testing.T) {
+	d := newInboundDemuxServer(nil, holdingSOCKS{})
+	d.SetMaxActiveConns(2)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go d.Serve(ln)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		d.Shutdown(ctx)
+	}()
+	dial := func() net.Conn {
+		c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		c.Write([]byte{5})
+		return c
+	}
+	var first net.Conn
+	for i := 0; i < 2; i++ {
+		c := dial()
+		if i == 0 {
+			first = c
+		}
+		defer c.Close()
+		if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
+			t.Fatalf("slot %d refused: %v", i+1, err)
+		}
+	}
+	c := dial()
+	defer c.Close()
+	if _, err := c.Read(make([]byte, 1)); err == nil {
+		t.Fatal("overflow accepted")
+	}
+	if _, cur, peak, rejected := d.admissionStats(); cur != 2 || peak != 2 || rejected != 1 {
+		t.Fatalf("got %d/%d/%d", cur, peak, rejected)
+	}
+
+	first.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, cur, _, _ := d.admissionStats(); cur == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("slot not released")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	replacement := dial()
+	defer replacement.Close()
+	if _, err := io.ReadFull(replacement, make([]byte, 1)); err != nil {
+		t.Fatalf("replacement refused: %v", err)
 	}
 }

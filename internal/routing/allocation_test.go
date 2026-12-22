@@ -330,3 +330,57 @@ func TestAllocationNoNormalPoolScan(t *testing.T) {
 		}
 	}
 }
+
+func TestAllocationCircuitScopeAndLastEligibleIP(t *testing.T) {
+	for _, policy := range []platform.AllocationPolicy{"BALANCED", "PREFER_LOW_LATENCY", "PREFER_IDLE_IP", "PREFER_UNUSED_IP", "ROUND_ROBIN_IP", "RANDOM_IP", "LEAST_CONNECTIONS"} {
+		t.Run(string(policy), func(t *testing.T) {
+			r, _, plat := allocationFixture(t, policy, 12, 2, 1)
+			now := time.Unix(1000, 0)
+			r.targetEgress = newTargetEgressCircuitTracker(func() time.Time { return now }, 16)
+			a := netip.MustParseAddr("192.0.2.1")
+			b := netip.MustParseAddr("192.0.2.2")
+			c := netip.MustParseAddr("192.0.2.3")
+			target := "api.example.co.uk:443"
+			for range 2 {
+				r.targetEgress.recordFailure(plat.ID, a, "https://assets.example.co.uk/path", "timeout")
+			}
+			excluded := map[netip.Addr]struct{}{b: {}}
+			for range 12 {
+				got, use, err := r.AcquireRoute(plat.Name, "", target, excluded)
+				if err != nil || got.EgressIP != c {
+					t.Fatalf("last eligible: %v %v", got.EgressIP, err)
+				}
+				use.Release()
+			}
+			excluded[c] = struct{}{}
+			if _, err := r.RouteRequestExcluding(plat.Name, "", target, excluded); !errors.Is(err, ErrNoAvailableNodes) {
+				t.Fatalf("empty pool: %v", err)
+			}
+			if got, err := r.RouteRequestExcluding(plat.Name, "user", "other.co.uk:443", excluded); err != nil || got.EgressIP != a {
+				t.Fatalf("unrelated target blocked: %v %v", got.EgressIP, err)
+			}
+			if _, err := r.RouteRequestExcluding(plat.Name, "user", target, excluded); !errors.Is(err, ErrNoAvailableNodes) {
+				t.Fatalf("sticky bypass: %v", err)
+			}
+			now = now.Add(targetEgressOpenDuration)
+			if got, err := r.RouteRequestExcluding(plat.Name, "", target, excluded); err != nil || got.EgressIP != a {
+				t.Fatalf("expiry: %v %v", got.EgressIP, err)
+			}
+		})
+	}
+}
+
+func TestAllocationCircuitOutsideViewDoesNotScan(t *testing.T) {
+	r, pool, plat := allocationFixture(t, platform.AllocationPolicyBalanced, 150, 150, 150)
+	counter := &getEntryCountPool{inner: pool}
+	r.pool = counter
+	for range 2 {
+		r.targetEgress.recordFailure(plat.ID, netip.MustParseAddr("192.0.2.44"), "example.com", "timeout")
+	}
+	if _, err := r.RouteRequest(plat.Name, "", "api.example.com:443"); err != nil {
+		t.Fatal(err)
+	}
+	if counter.getCalls > 8 {
+		t.Fatalf("unrelated exit triggered %d lookups for one P2C pick", counter.getCalls)
+	}
+}

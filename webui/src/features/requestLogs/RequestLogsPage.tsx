@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { createColumnHelper } from "@tanstack/react-table";
 import { AlertTriangle, Eraser, RefreshCw, Sparkles, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
@@ -19,7 +19,7 @@ import { formatApiErrorMessage } from "../../lib/error-message";
 import { formatDateTime } from "../../lib/time";
 import { getSystemConfig } from "../systemConfig/api";
 import { getRequestLog, getRequestLogPayloads, listRequestLogs } from "./api";
-import type { RequestLogItem, RequestLogListFilters } from "./types";
+import type { RequestLogItem, RequestLogListFilters, RequestLogPayloads } from "./types";
 
 type BoolFilter = "all" | "true" | "false";
 type ProxyTypeFilter = "all" | "1" | "2" | "3";
@@ -342,11 +342,13 @@ export function RequestLogsPage() {
   const [selectedLogId, setSelectedLogId] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [payloadTab, setPayloadTab] = useState<PayloadTab>("request");
-  const [payloadData, setPayloadData] = useState<{ headers: string; body: string }>({
-    headers: "",
-    body: "",
-  });
-  const [payloadDecodePending, setPayloadDecodePending] = useState(false);
+  const [decoded, setDecoded] = useState<{
+    source: RequestLogPayloads;
+    tab: PayloadTab;
+    translate: typeof t;
+    headers: string;
+    body: string;
+  }>();
   const { toasts, dismissToast } = useToast();
 
   const configQuery = useQuery({
@@ -480,21 +482,17 @@ export function RequestLogsPage() {
     setDrawerOpen(false);
   };
 
+  // Never show the previous request or tab while its replacement is decoding.
+  const currentPayload = decoded && decoded.source === payloadQuery.data && decoded.tab === payloadTab && decoded.translate === t
+    ? decoded : undefined;
+  const payloadDecodePending = Boolean(payloadQuery.data && !currentPayload);
+  const payloadData = currentPayload ?? { headers: "", body: "" };
+
   useEffect(() => {
-    let cancelled = false;
     const payload = payloadQuery.data;
-
-    if (!payload) {
-      setPayloadData({ headers: "", body: "" });
-      setPayloadDecodePending(false);
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    setPayloadData({ headers: "", body: "" });
-    setPayloadDecodePending(true);
-
+    if (!payload) return;
+    let cancelled = false;
+    const key = { source: payload, tab: payloadTab, translate: t };
     const decodePayload = async () => {
       const [headersBase64, bodyBase64] =
         payloadTab === "request"
@@ -509,8 +507,7 @@ export function RequestLogsPage() {
       if (cancelled) {
         return;
       }
-      setPayloadData({ headers, body });
-      setPayloadDecodePending(false);
+      setDecoded({ ...key, headers, body });
     };
 
     void decodePayload().catch((error: unknown) => {
@@ -518,8 +515,7 @@ export function RequestLogsPage() {
         return;
       }
       const message = error instanceof Error ? translatePayloadDecodeErrorMessage(error.message, t) : t("未知错误");
-      setPayloadData({ headers: "", body: t("[Body 解码失败：{{message}}]", { message }) });
-      setPayloadDecodePending(false);
+      setDecoded({ ...key, headers: "", body: t("[Body 解码失败：{{message}}]", { message }) });
     });
 
     return () => {
@@ -528,7 +524,7 @@ export function RequestLogsPage() {
   }, [payloadQuery.data, payloadTab, t]);
 
   const hasMore = Boolean(logsQuery.data?.has_more && logsQuery.data?.next_cursor);
-  const renderProxyTypeBadge = (proxyType: number, context: "table" | "drawer" = "table") => {
+  const renderProxyTypeBadge = useCallback((proxyType: number, context: "table" | "drawer" = "table") => {
     const className = proxyTypeBadgeClassName(proxyType);
     if (!className) {
       return t(proxyTypeLabel(proxyType));
@@ -544,7 +540,7 @@ export function RequestLogsPage() {
     }
 
     return <Badge className={className}>{label}</Badge>;
-  };
+  }, [t]);
 
   const col = useMemo(() => createColumnHelper<RequestLogItem>(), []);
 
@@ -655,7 +651,7 @@ export function RequestLogsPage() {
         },
       }),
     ],
-    [col, t]
+    [col, t, renderProxyTypeBadge]
   );
 
   return (
@@ -968,6 +964,9 @@ export function RequestLogsPage() {
                   color: "var(--text-secondary)",
                   lineHeight: "1.6",
                 }}>
+                  {detailLog.http_method === "CONNECT" && detailLog.http_status === 200 && (
+                    <p className="muted">{t("CONNECT 200 仅表示隧道已建立，不代表目标业务成功。")}</p>
+                  )}
                   {(detailLog.resin_error || detailLog.upstream_stage || detailLog.upstream_err_kind || detailLog.upstream_errno || detailLog.upstream_err_msg) ? (
                     <table style={{ borderCollapse: "collapse", width: "100%" }}>
                       <tbody>

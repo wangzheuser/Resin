@@ -304,7 +304,7 @@ func (r *Router) decideStickyLease(
 			return newLease, xsync.UpdateOp, hitResult, nil
 		}
 		_, explicitlyExcluded := opts.excluded[current.EgressIP]
-		if !explicitlyExcluded && !r.targetEgress.isOpen(plat.ID, current.EgressIP, targetDomain) {
+		if !explicitlyExcluded && !r.targetEgress.isOpenDomain(plat.ID, current.EgressIP, targetDomain) {
 			if newLease, rotatedResult, ok := r.tryLeaseSameIPRotation(plat, account, current, targetDomain, nowNs); ok {
 				return newLease, xsync.UpdateOp, rotatedResult, nil
 			}
@@ -383,7 +383,7 @@ func (r *Router) tryLeaseHit(
 	if _, excluded := excludedEgressIPs[current.EgressIP]; excluded {
 		return Lease{}, RouteResult{}, false
 	}
-	if r.targetEgress.isOpen(plat.ID, current.EgressIP, targetDomain) {
+	if r.targetEgress.isOpenDomain(plat.ID, current.EgressIP, targetDomain) {
 		return Lease{}, RouteResult{}, false
 	}
 	entry, ok := r.pool.GetEntry(current.NodeHash)
@@ -528,19 +528,12 @@ func (r *Router) selectLiveRandomRoute(
 	excludedEgressIPs map[netip.Addr]struct{},
 ) (node.Hash, *node.NodeEntry, error) {
 	var lastMissing node.Hash
-	var requireLiveFilter bool
+	eligible := func(entry *node.NodeEntry) bool {
+		ip := entry.GetEgressIP()
+		_, excluded := excludedEgressIPs[ip]
+		return !excluded && plat.AllowsEgress(entry, ip) && !r.targetEgress.isOpenDomain(plat.ID, ip, targetDomain)
+	}
 	for i := 0; i < livePickAttempts; i++ {
-		filterNeeded := requireLiveFilter || len(excludedEgressIPs) > 0 || r.targetEgress.hasOpen(plat.ID, targetDomain)
-		var eligible func(node.Hash, *node.NodeEntry) bool
-		if filterNeeded {
-			eligible = func(_ node.Hash, entry *node.NodeEntry) bool {
-				ip := entry.GetEgressIP()
-				if _, excluded := excludedEgressIPs[ip]; excluded {
-					return false
-				}
-				return plat.AllowsEgress(entry, ip) && !r.targetEgress.isOpen(plat.ID, ip, targetDomain)
-			}
-		}
 		h, err := randomRouteFiltered(
 			plat,
 			stats,
@@ -554,11 +547,8 @@ func (r *Router) selectLiveRandomRoute(
 			return node.Zero, nil, err
 		}
 		entry, ok := r.pool.GetEntry(h)
-		if ok {
-			if plat.AllowsEgress(entry, entry.GetEgressIP()) {
-				return h, entry, nil
-			}
-			requireLiveFilter = true
+		if ok && eligible(entry) {
+			return h, entry, nil
 		}
 		lastMissing = h
 	}

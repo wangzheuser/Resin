@@ -31,12 +31,13 @@ type NodeEntry struct {
 	LastError       string
 
 	// Atomic dynamic fields for concurrent hot-path reads.
-	FailureCount       atomic.Int32
-	CircuitOpenSince   atomic.Int64               // unix-nano; 0 = not open
-	egressIP           atomic.Pointer[netip.Addr] // nil before first store
-	egressVerification atomic.Pointer[EgressVerification]
-	egressRegion       atomic.Pointer[string] // lowercase country code from probe trace; nil when unknown
-	LastEgressUpdate   atomic.Int64           // unix-nano of last successful egress-IP sample
+	FailureCount             atomic.Int32
+	CircuitOpenSince         atomic.Int64               // unix-nano; 0 = not open
+	egressIP                 atomic.Pointer[netip.Addr] // nil before first store
+	egressVerification       atomic.Pointer[EgressVerification]
+	egressRegion             atomic.Pointer[string] // lowercase country code from probe trace; nil when unknown
+	LastEgressRecheckSuccess atomic.Int64           // Process-local time of the last successful overdue recheck.
+	LastEgressUpdate         atomic.Int64           // unix-nano of last successful egress-IP sample
 	// Probe-attempt timestamps (unix-nano). These are updated regardless of
 	// probe success/failure, and are used by probe schedulers.
 	LastLatencyProbeAttempt          atomic.Int64
@@ -311,4 +312,25 @@ func (e *NodeEntry) GetLastError() string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.LastError
+}
+
+// EgressFreshness describes a successful sample, not a probe attempt or a
+// classification verification. It is diagnostic, not an eligibility rule.
+func (e *NodeEntry) EgressFreshness(now time.Time, interval time.Duration) string {
+	if !e.GetEgressIP().IsValid() {
+		return "unknown"
+	}
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+	stamp := e.LastEgressUpdate.Load()
+	age := now.Sub(time.Unix(0, stamp))
+	switch {
+	case stamp <= 0 || age < 0 || age/interval >= 2:
+		return "expired"
+	case age >= interval:
+		return "due"
+	default:
+		return "fresh"
+	}
 }

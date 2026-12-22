@@ -150,6 +150,7 @@ func (s *Socks5Inbound) ServeConnContext(baseCtx context.Context, conn net.Conn)
 			lifecycle.setNetOK(false)
 			_ = writeSocks5Reply(conn, socks5ReplyGeneralFailure, nil)
 		} else if prepare.canceled {
+			lifecycle.finished.TunnelOutcome = "canceled"
 			lifecycle.setNetOK(true)
 		}
 		return
@@ -165,15 +166,7 @@ func (s *Socks5Inbound) ServeConnContext(baseCtx context.Context, conn net.Conn)
 	}
 
 	relay := pumpPreparedTunnel(conn, reader, prepare.session, s.tunnelOpts)
-	lifecycle.addIngressBytes(relay.ingressBytes)
-	lifecycle.addEgressBytes(relay.egressBytes)
-	if relay.proxyErr != nil {
-		lifecycle.setProxyError(relay.proxyErr)
-		lifecycle.setUpstreamError(relay.upstreamStage, relay.upstreamErr)
-	}
-	lifecycle.setNetOK(relay.netOK)
-	detail := summarizeUpstreamError(relay.upstreamErr)
-	prepare.session.recordResult(relay.netOK, detail.Kind, !relay.netOK && shouldRecordTargetEgressFailure(detail))
+	lifecycle.finishTunnel(prepare.session, relay)
 }
 
 func (s *Socks5Inbound) performHandshake(conn net.Conn, reader *bufio.Reader) socks5HandshakeResult {

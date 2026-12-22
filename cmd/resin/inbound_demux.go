@@ -36,7 +36,8 @@ type inboundDemuxServer struct {
 	activeConns    map[net.Conn]struct{}
 	sniffConns     map[net.Conn]struct{}
 	workerWG       sync.WaitGroup
-	activeWorkers  int
+	admittedPeak   int
+	rejectedLimit  uint64
 	maxActiveConns int
 	baseCtx        context.Context
 	cancelBase     context.CancelFunc
@@ -95,7 +96,7 @@ func (s *inboundDemuxServer) Serve(ln net.Listener) error {
 			return err
 		}
 		tempDelay = 0
-		if !s.tryStartConnWorker() {
+		if !s.tryStartConnWorker(conn) {
 			_ = conn.Close()
 			continue
 		}
@@ -170,14 +171,7 @@ func (s *inboundDemuxServer) Shutdown(ctx context.Context) error {
 }
 
 func (s *inboundDemuxServer) handleAcceptedConn(conn net.Conn) {
-	defer func() {
-		s.mu.Lock()
-		s.activeWorkers--
-		s.mu.Unlock()
-		s.workerWG.Done()
-	}()
-	s.trackActiveConn(conn)
-	s.trackSniffConn(conn)
+	defer s.workerWG.Done()
 
 	reader := bufio.NewReader(conn)
 	if err := conn.SetReadDeadline(time.Now().Add(inboundDemuxSniffTimeout)); err != nil {
@@ -237,47 +231,35 @@ func (s *inboundDemuxServer) isShuttingDown() bool {
 	return s.shuttingDown
 }
 
-func (s *inboundDemuxServer) tryStartConnWorker() bool {
+// One reservation spans sniffing, handoff and the entire hijacked connection.
+// Register both sets under the shutdown lock before starting a worker.
+func (s *inboundDemuxServer) tryStartConnWorker(conn net.Conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.shuttingDown {
 		return false
 	}
-	// activeWorkers covers connections still in protocol sniffing; activeConns
-	// covers connections handed to HTTP/SOCKS handlers. Count both so hijacked
-	// CONNECT tunnels remain subject to the admission limit after sniffing ends.
-	if s.maxActiveConns > 0 && s.activeWorkers+len(s.activeConns) >= s.maxActiveConns {
+	if s.maxActiveConns > 0 && len(s.activeConns) >= s.maxActiveConns {
+		s.rejectedLimit++
 		return false
 	}
-	// Registering the worker while holding mu keeps new Add(1) calls serialized
-	// with Shutdown() transitioning into workerWG.Wait().
+	s.activeConns[conn] = struct{}{}
+	s.sniffConns[conn] = struct{}{}
+	s.admittedPeak = max(s.admittedPeak, len(s.activeConns))
 	s.workerWG.Add(1)
-	s.activeWorkers++
 	return true
 }
 
-func (s *inboundDemuxServer) trackActiveConn(conn net.Conn) {
+func (s *inboundDemuxServer) admissionStats() (limit, current, peak int, rejected uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.activeConns == nil {
-		s.activeConns = make(map[net.Conn]struct{})
-	}
-	s.activeConns[conn] = struct{}{}
+	return s.maxActiveConns, len(s.activeConns), s.admittedPeak, s.rejectedLimit
 }
 
 func (s *inboundDemuxServer) untrackActiveConn(conn net.Conn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.activeConns, conn)
-}
-
-func (s *inboundDemuxServer) trackSniffConn(conn net.Conn) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sniffConns == nil {
-		s.sniffConns = make(map[net.Conn]struct{})
-	}
-	s.sniffConns[conn] = struct{}{}
 }
 
 func (s *inboundDemuxServer) untrackSniffConn(conn net.Conn) {

@@ -61,4 +61,26 @@ func TestNodePoolStatsAdapter_HealthyNodesRequiresOutbound(t *testing.T) {
 	if got, want := adapter.UniqueHealthyEgressIPCount(), 1; got != want {
 		t.Fatalf("unique_healthy_egress_ips: got %d, want %d", got, want)
 	}
+
+	if due, expired, only, _ := adapter.EgressAgeStats(""); due != 0 || expired != 1 || only != 1 {
+		t.Fatalf("age %d %d %d", due, expired, only)
+	}
+	noOutbound.Outbound.Store(&healthyOb)
+	noOutbound.LastEgressUpdate.Store(time.Now().UnixNano())
+	noOutbound.LastEgressRecheckSuccess.Store(time.Now().UnixNano())
+	if _, _, _, got := adapter.EgressAgeStats(""); got != 1 {
+		t.Fatalf("recheck count %d", got)
+	}
+	noOutbound.LastEgressRecheckSuccess.Store(time.Now().Add(-16 * time.Minute).UnixNano())
+	if _, _, _, got := adapter.EgressAgeStats(""); got != 0 {
+		t.Fatalf("old recheck counted %d", got)
+	}
+	if _, expired, only, _ := adapter.EgressAgeStats(""); expired != 1 || only != 0 {
+		t.Fatalf("fresh sibling ignored %d %d", expired, only)
+	}
+	adapter.egressInterval = func() time.Duration { return time.Minute }
+	noOutbound.LastEgressUpdate.Store(time.Now().Add(-90 * time.Second).UnixNano())
+	if due, expired, only, _ := adapter.EgressAgeStats(""); due != 1 || expired != 1 || only != 0 {
+		t.Fatalf("hot interval %d %d %d", due, expired, only)
+	}
 }

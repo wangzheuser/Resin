@@ -34,22 +34,18 @@ import (
 )
 
 type resinApp struct {
-	envCfg         *config.EnvConfig
-	runtimeCfg     *atomic.Pointer[config.RuntimeConfig]
-	accountMatcher *proxy.AccountMatcherRuntime
-	geoSvc         *geoip.Service
-	egressIntel    *egressintel.Service
-	topoRuntime    *topologyRuntime
-	flushWorker    *state.CacheFlushWorker
-	metricsDB      *metrics.MetricsRepo
-	metricsManager *metrics.Manager
-	requestlogRepo *requestlog.Repo
-	requestlogSvc  *requestlog.Service
-	inboundSrv     interface {
-		Serve(net.Listener) error
-		Shutdown(context.Context) error
-		SetMaxActiveConns(int)
-	}
+	envCfg              *config.EnvConfig
+	runtimeCfg          *atomic.Pointer[config.RuntimeConfig]
+	accountMatcher      *proxy.AccountMatcherRuntime
+	geoSvc              *geoip.Service
+	egressIntel         *egressintel.Service
+	topoRuntime         *topologyRuntime
+	flushWorker         *state.CacheFlushWorker
+	metricsDB           *metrics.MetricsRepo
+	metricsManager      *metrics.Manager
+	requestlogRepo      *requestlog.Repo
+	requestlogSvc       *requestlog.Service
+	inboundSrv          *inboundDemuxServer
 	inboundLn           net.Listener
 	transportPool       *proxy.OutboundTransportPool
 	proxySessionManager *proxy.ProxySessionManager
@@ -360,8 +356,10 @@ func (a *resinApp) initObservability() error {
 		LeasesRealtimeCapacity:      metricsCfg.LeasesRealtimeCapacity,
 		LeasesIntervalSec:           metricsCfg.LeasesIntervalSec,
 		RuntimeStats: &runtimeStatsAdapter{
-			pool:   a.topoRuntime.pool,
-			router: a.topoRuntime.router,
+			admission:      func() (int, int, int, uint64) { return a.inboundSrv.admissionStats() },
+			egressInterval: func() time.Duration { return time.Duration(runtimeConfigSnapshot(a.runtimeCfg).MaxEgressTestInterval) },
+			pool:           a.topoRuntime.pool,
+			router:         a.topoRuntime.router,
 			authorities: func() []string {
 				return runtimeConfigSnapshot(a.runtimeCfg).LatencyAuthorities
 			},

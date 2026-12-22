@@ -11,6 +11,7 @@ import (
 
 	"github.com/Resinat/Resin/internal/metrics"
 	"github.com/Resinat/Resin/internal/proxy"
+	"github.com/Resinat/Resin/internal/routing"
 )
 
 type testPlatformStats struct {
@@ -34,9 +35,10 @@ func (s testPlatformStats) UniqueHealthyEgressIPCount() int {
 
 func (s testPlatformStats) LeaseCountsByPlatform() map[string]int { return nil }
 
-func (s testPlatformStats) TargetEgressCircuitStats() (int, uint64, uint64, uint64) {
-	return s.targetCircuitOpen, s.failoverAttempts, s.failoverSuccesses, s.failoverFailures
+func (s testPlatformStats) TargetEgressCircuitStats() routing.TargetEgressStats {
+	return routing.TargetEgressStats{Open: s.targetCircuitOpen, FailoverAttempts: s.failoverAttempts, FailoverSuccesses: s.failoverSuccesses, FailoverFailures: s.failoverFailures}
 }
+func (s testPlatformStats) InboundStats() (int, int, int, uint64) { return 256, 10, 123, 4 }
 
 func (s testPlatformStats) RoutableNodeCount(platformID string) (int, bool) {
 	_, ok := s.platforms[platformID]
@@ -382,6 +384,9 @@ func TestMetricsHandlers_SnapshotNodePool_IncludesHealthyEgressIPCount(t *testin
 	}
 	if body["egress_ip_count"] != float64(6) {
 		t.Fatalf("egress_ip_count: got %v, want 6", body["egress_ip_count"])
+	}
+	if body["inbound_limit"] != float64(256) || body["inbound_admitted_peak"] != float64(123) || body["inbound_rejected_limit_total"] != float64(4) || body["lease_samples_dropped_total"] != float64(0) {
+		t.Fatal("missing runtime counters")
 	}
 	if body["healthy_egress_ip_count"] != float64(4) {
 		t.Fatalf("healthy_egress_ip_count: got %v, want 4", body["healthy_egress_ip_count"])

@@ -694,9 +694,18 @@ func buildAccountMatcher(engine *state.StateEngine) *proxy.AccountMatcherRuntime
 // runtimeStatsAdapter implements metrics.RuntimeStatsProvider using
 // GlobalNodePool + Router.
 type runtimeStatsAdapter struct {
-	pool        *topology.GlobalNodePool
-	router      *routing.Router
-	authorities func() []string
+	admission      func() (int, int, int, uint64)
+	egressInterval func() time.Duration
+	pool           *topology.GlobalNodePool
+	router         *routing.Router
+	authorities    func() []string
+}
+
+func (a *runtimeStatsAdapter) InboundStats() (int, int, int, uint64) {
+	if a.admission == nil {
+		return 0, 0, 0, 0
+	}
+	return a.admission()
 }
 
 func (a *runtimeStatsAdapter) TotalNodes() int { return a.pool.Size() }
@@ -724,6 +733,55 @@ func (a *runtimeStatsAdapter) EgressIPCount() int {
 	return len(seen)
 }
 
+// Count an exit at risk only if every eligible path has an expired sample.
+func (a *runtimeStatsAdapter) EgressAgeStats(platformID string) (due, expired, expiredOnly, rechecked int) {
+	now := time.Now()
+	interval := 24 * time.Hour
+	if a.egressInterval != nil {
+		interval = a.egressInterval()
+	}
+	usable := make(map[netip.Addr]bool)
+	add := func(entry *node.NodeEntry) {
+		ip := entry.GetEgressIP()
+		if !ip.IsValid() {
+			return
+		}
+		if last := entry.LastEgressRecheckSuccess.Load(); last > 0 && last <= now.UnixNano() && last >= now.Add(-15*time.Minute).UnixNano() {
+			rechecked++
+		}
+		state := entry.EgressFreshness(now, interval)
+		switch state {
+		case "due":
+			due++
+		case "expired":
+			expired++
+		}
+		usable[ip] = usable[ip] || state != "expired"
+	}
+	if platformID == "" {
+		healthy := a.pool.MakeHealthyAndEnabledEvaluator()
+		a.pool.RangeNodes(func(_ node.Hash, e *node.NodeEntry) bool {
+			if healthy(e) {
+				add(e)
+			}
+			return true
+		})
+	} else if plat, ok := a.pool.GetPlatform(platformID); ok {
+		plat.View().Range(func(h node.Hash) bool {
+			if e, ok := a.pool.GetEntry(h); ok && e.IsHealthy() && plat.AllowsEgress(e, e.GetEgressIP()) {
+				add(e)
+			}
+			return true
+		})
+	}
+	for _, ok := range usable {
+		if !ok {
+			expiredOnly++
+		}
+	}
+	return
+}
+
 func (a *runtimeStatsAdapter) UniqueHealthyEgressIPCount() int {
 	seen := make(map[netip.Addr]struct{})
 	isHealthyAndEnabled := a.pool.MakeHealthyAndEnabledEvaluator()
@@ -740,12 +798,11 @@ func (a *runtimeStatsAdapter) UniqueHealthyEgressIPCount() int {
 }
 
 // TargetEgressCircuitStats returns process-local target circuit and failover counters.
-func (a *runtimeStatsAdapter) TargetEgressCircuitStats() (int, uint64, uint64, uint64) {
-	if a == nil || a.router == nil {
-		return 0, 0, 0, 0
+func (a *runtimeStatsAdapter) TargetEgressCircuitStats() routing.TargetEgressStats {
+	if a == nil {
+		return routing.TargetEgressStats{}
 	}
-	stats := a.router.TargetEgressStats()
-	return stats.Open, stats.FailoverAttempts, stats.FailoverSuccesses, stats.FailoverFailures
+	return a.router.TargetEgressStats()
 }
 
 func (a *runtimeStatsAdapter) LeaseCountsByPlatform() map[string]int {

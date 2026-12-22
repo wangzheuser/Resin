@@ -38,6 +38,11 @@ type failedLeaseEgress struct {
 
 // TargetEgressStats is the current in-memory target-egress circuit snapshot.
 type TargetEgressStats struct {
+	FailoverCanceled  uint64
+	ShadowWindows     uint64
+	ShadowHits        uint64
+	ShadowNetOK       uint64
+	ShadowNoIngress   uint64
 	Open              int
 	FailoverAttempts  uint64
 	FailoverSuccesses uint64
@@ -53,6 +58,13 @@ type targetEgressCircuitTracker struct {
 	failoverAttempts  uint64
 	failoverSuccesses uint64
 	failoverFailures  uint64
+	failoverCanceled  uint64
+	shadow            map[targetEgressCircuitKey]shadowFailures
+	shadowWindows     uint64
+	shadowHits        uint64
+	shadowNetOK       uint64
+	shadowNoIngress   uint64
+	lastShadowPrune   time.Time
 }
 
 // newTargetEgressCircuitTracker creates a bounded process-local circuit tracker.
@@ -68,6 +80,7 @@ func newTargetEgressCircuitTracker(now func() time.Time, maxEntries int) *target
 		maxEntries:   maxEntries,
 		entries:      make(map[targetEgressCircuitKey]targetEgressCircuitState),
 		failedLeases: make(map[string]failedLeaseEgress),
+		shadow:       make(map[targetEgressCircuitKey]shadowFailures),
 	}
 }
 
@@ -192,19 +205,19 @@ func (t *targetEgressCircuitTracker) recordSuccess(platformID string, egressIP n
 	}
 }
 
-// isOpen reports whether the egress is temporarily unavailable for the target domain.
-func (t *targetEgressCircuitTracker) isOpen(platformID string, egressIP netip.Addr, target string) bool {
-	if t == nil || platformID == "" || !egressIP.IsValid() {
+// All route paths receive the domain already normalized by routePlatform.
+func (t *targetEgressCircuitTracker) isOpenDomain(platformID string, egressIP netip.Addr, domain string) bool {
+	if t == nil || platformID == "" || !egressIP.IsValid() || domain == "" {
 		return false
 	}
-	key := targetEgressKey(platformID, egressIP, target)
-	now := t.now()
+	key := targetEgressCircuitKey{platformID: platformID, egressIP: egressIP, targetDomain: domain}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	state, ok := t.entries[key]
 	if !ok {
 		return false
 	}
+	now := t.now()
 	state.lastAccess = now
 	if !state.openUntil.IsZero() && !now.Before(state.openUntil) {
 		state.openUntil = time.Time{}
@@ -221,25 +234,6 @@ func (t *targetEgressCircuitTracker) isOpen(platformID string, egressIP netip.Ad
 	}
 	t.entries[key] = state
 	return !state.openUntil.IsZero()
-}
-
-// hasOpen reports whether filtering is needed for a platform and target domain.
-func (t *targetEgressCircuitTracker) hasOpen(platformID, target string) bool {
-	if t == nil || platformID == "" {
-		return false
-	}
-	domain := netutil.ExtractDomain(target)
-	now := t.now()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.cleanupLocked(now)
-	for key, state := range t.entries {
-		if key.platformID == platformID && key.targetDomain == domain &&
-			!state.openUntil.IsZero() && now.Before(state.openUntil) {
-			return true
-		}
-	}
-	return false
 }
 
 // cleanup removes inactive circuit entries.
@@ -271,6 +265,7 @@ func (t *targetEgressCircuitTracker) snapshot() TargetEgressStats {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.cleanupLocked(now)
+	t.pruneShadow(now)
 	open := 0
 	for _, state := range t.entries {
 		if !state.openUntil.IsZero() && now.Before(state.openUntil) {
@@ -282,6 +277,7 @@ func (t *targetEgressCircuitTracker) snapshot() TargetEgressStats {
 		FailoverAttempts:  t.failoverAttempts,
 		FailoverSuccesses: t.failoverSuccesses,
 		FailoverFailures:  t.failoverFailures,
+		FailoverCanceled:  t.failoverCanceled, ShadowWindows: t.shadowWindows, ShadowHits: t.shadowHits, ShadowNetOK: t.shadowNetOK, ShadowNoIngress: t.shadowNoIngress,
 	}
 }
 
@@ -339,4 +335,103 @@ func targetEgressKey(platformID string, egressIP netip.Addr, target string) targ
 func hashEgressIP(ip netip.Addr) string {
 	sum := sha256.Sum256([]byte(ip.String()))
 	return hex.EncodeToString(sum[:6])
+}
+
+// Shadow observations never participate in hasOpen/isOpen, lease eviction or routing.
+type shadowFailures struct {
+	first, until time.Time
+	count        int
+}
+
+func (t *targetEgressCircuitTracker) pruneShadow(now time.Time) {
+	t.lastShadowPrune = now
+	for key, v := range t.shadow {
+		if now.Sub(v.first) > targetEgressEntryTTL && !now.Before(v.until) {
+			delete(t.shadow, key)
+		}
+	}
+}
+
+// Pin the decision when the route is selected, even if this CONNECT outlives the window.
+type ConnectObservation struct {
+	tracker *targetEgressCircuitTracker
+	key     targetEgressCircuitKey
+	hit     bool
+}
+
+func (r *Router) BeginConnectObservation(route RouteResult, target string, started time.Time) ConnectObservation {
+	if r == nil || r.targetEgress == nil || route.PlatformID == "" || !route.EgressIP.IsValid() {
+		return ConnectObservation{}
+	}
+	k := targetEgressKey(route.PlatformID, route.EgressIP.Unmap(), target)
+	if k.targetDomain == "" {
+		return ConnectObservation{}
+	}
+	t := r.targetEgress
+	t.mu.Lock()
+	until := t.shadow[k].until
+	t.mu.Unlock()
+	return ConnectObservation{tracker: t, key: k, hit: !until.IsZero() && !started.Before(until.Add(-targetEgressOpenDuration)) && started.Before(until)}
+}
+
+func (o ConnectObservation) Finish(netOK, both, noIngress bool) {
+	t, k := o.tracker, o.key
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if o.hit {
+		t.shadowHits++
+		if netOK {
+			t.shadowNetOK++
+		}
+		if noIngress {
+			t.shadowNoIngress++
+		}
+	}
+	now := t.now()
+	v, ok := t.shadow[k]
+	if ok && !v.until.IsZero() {
+		if now.Before(v.until) {
+			return
+		}
+		delete(t.shadow, k)
+		ok = false
+	}
+	if both {
+		delete(t.shadow, k)
+		return
+	}
+	if !noIngress {
+		return
+	}
+	if !ok || now.Sub(v.first) > targetEgressEntryTTL {
+		if !ok && len(t.shadow) >= t.maxEntries {
+			if now.Sub(t.lastShadowPrune) < time.Minute {
+				return
+			}
+			t.pruneShadow(now)
+			if len(t.shadow) >= t.maxEntries {
+				return
+			}
+		}
+		v = shadowFailures{first: now}
+	}
+	v.count++
+	if v.count == 5 {
+		v.until = now.Add(targetEgressOpenDuration)
+		t.shadowWindows++
+	}
+	t.shadow[k] = v
+}
+
+func (r *Router) RecordFailoverCanceled() {
+	if r == nil || r.targetEgress == nil {
+		return
+	}
+	t := r.targetEgress
+	t.mu.Lock()
+	t.failoverCanceled++
+	t.mu.Unlock()
 }

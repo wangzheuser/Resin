@@ -2,7 +2,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Info, Plus, RefreshCw, Search, Sparkles } from "lucide-react";
 import { useState } from "react";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { useNavigate } from "react-router-dom";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
@@ -82,7 +82,10 @@ export function PlatformPage() {
     resolver: zodResolver(platformFormSchema),
     defaultValues: defaultPlatformFormValues,
   });
-  const createEmptyAccountBehavior = createForm.watch("reverse_proxy_empty_account_behavior");
+  const [createEmptyAccountBehavior, allocationPolicy] = useWatch({
+    control: createForm.control,
+    name: ["reverse_proxy_empty_account_behavior", "allocation_policy"],
+  });
 
   const createMutation = useMutation({
     mutationFn: createPlatform,
@@ -324,7 +327,7 @@ export function PlatformPage() {
                   ))}
                 </Select>
                 <p id="create-policy-hint" className="muted" style={{ marginTop: 4, fontSize: 12 }}>
-                  {t(allocationPolicyHint[createForm.watch("allocation_policy")])}
+                  {t(allocationPolicyHint[allocationPolicy])}
                 </p>
               </div>
 

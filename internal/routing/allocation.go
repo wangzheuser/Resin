@@ -74,39 +74,38 @@ type ipPick struct {
 	excluded map[netip.Addr]struct{}
 }
 
-func (p ipPick) valid(h node.Hash, ip netip.Addr) bool {
-	if h == node.Zero {
-		return false
+func (p ipPick) eligible(h node.Hash, ip netip.Addr) *node.NodeEntry {
+	if h != node.Zero {
+		if e, ok := p.router.pool.GetEntry(h); ok && e.IsHealthy() && e.GetEgressIP() == ip && p.plat.View().Contains(h) && p.plat.AllowsEgress(e, ip) {
+			return e
+		}
 	}
-	e, ok := p.router.pool.GetEntry(h)
-	return ok && e.IsHealthy() && e.GetEgressIP() == ip && p.plat.View().Contains(h) && p.plat.AllowsEgress(e, ip)
+	return nil
 }
 
-func (p ipPick) faster(a, b node.Hash) bool {
-	x, y := compareLatencies(a, b, p.router.pool, p.target, p.router.authorities(), p.router.p2cWindow())
+func (p ipPick) faster(a, b *node.NodeEntry) bool {
+	x, y := compareLatencies(a, b, p.target, p.router.authorities(), p.router.p2cWindow())
 	return x > 0 && y > 0 && x < y
 }
 
-func (p ipPick) node(ip netip.Addr) node.Hash {
-	if _, excluded := p.excluded[ip]; excluded || !ip.IsValid() || p.router.targetEgress.isOpen(p.plat.ID, ip, p.target) {
-		return node.Zero
+func (p ipPick) node(ip netip.Addr) *node.NodeEntry {
+	if _, excluded := p.excluded[ip]; excluded || !ip.IsValid() || p.router.targetEgress.isOpenDomain(p.plat.ID, ip, p.target) {
+		return nil
 	}
 	a, b := p.index.Sample(ip)
-	if p.valid(a, ip) {
-		if p.valid(b, ip) && p.faster(b, a) {
-			return b
-		}
-		return a
+	first, second := p.eligible(a, ip), p.eligible(b, ip)
+	if first != nil && (second == nil || !p.faster(second, first)) {
+		return first
 	}
-	if p.valid(b, ip) {
-		return b
+	if second != nil {
+		return second
 	}
 	for _, h := range p.index.Members(ip) {
-		if p.valid(h, ip) {
-			return h
+		if entry := p.eligible(h, ip); entry != nil {
+			return entry
 		}
 	}
-	return node.Zero
+	return nil
 }
 
 func (s *IPLoadStats) load(ip netip.Addr) int64 {
@@ -132,19 +131,19 @@ func (s *IPLoadStats) repair(c platform.IPChoice) bool {
 
 // Slow path only when the first IP was filtered. Inspect eligible IPs once;
 // exclusions belong to this request, never remove them from the shared heap.
-func (p ipPick) fallback(s *IPLoadStats, last netip.Addr) (netip.Addr, node.Hash, uint64) {
+func (p ipPick) fallback(s *IPLoadStats, last netip.Addr) (netip.Addr, *node.NodeEntry, uint64) {
 	choices, version := p.index.Snapshot(last)
 	var best platform.IPChoice
-	var selected node.Hash
+	var selected *node.NodeEntry
 	seen := 0
 	for _, c := range choices {
-		h := p.node(c.IP)
-		if h == node.Zero {
+		entry := p.node(c.IP)
+		if entry == nil {
 			continue
 		}
 		switch p.plat.AllocationPolicy {
 		case platform.AllocationPolicyRoundRobinIP:
-			return c.IP, h, version
+			return c.IP, entry, version
 		case platform.AllocationPolicyRandomIP:
 			seen++
 			if rand.IntN(seen) != 0 {
@@ -154,11 +153,11 @@ func (p ipPick) fallback(s *IPLoadStats, last netip.Addr) (netip.Addr, node.Hash
 			s.mu.Lock()
 			c.Load = s.load(c.IP)
 			s.mu.Unlock()
-			if selected != node.Zero && !c.Before(best) {
+			if selected != nil && !c.Before(best) {
 				continue
 			}
 		}
-		best, selected = c, h
+		best, selected = c, entry
 	}
 	return best.IP, selected, version
 }
@@ -206,17 +205,18 @@ func (r *Router) allocateIP(plat *platform.Platform, s *IPLoadStats, target stri
 			}
 			return RouteResult{}, ErrNoAvailableNodes
 		}
-		ip, h := a.IP, p.node(a.IP)
-		if h == node.Zero {
-			ip, h, version = p.fallback(s, last)
+		ip, entry := a.IP, p.node(a.IP)
+		if entry == nil {
+			ip, entry, version = p.fallback(s, last)
+			if entry == nil {
+				return RouteResult{}, ErrNoAvailableNodes
+			}
 		} else if b.IP.IsValid() {
-			if other := p.node(b.IP); other != node.Zero && p.faster(other, h) {
-				ip, h = b.IP, other
+			if other := p.node(b.IP); other != nil && p.faster(other, entry) {
+				ip, entry = b.IP, other
 			}
 		}
-		if h == node.Zero {
-			return RouteResult{}, ErrNoAvailableNodes
-		}
+		h := entry.Hash
 
 		// Do not hold the accounting lock during filtering, latency reads or scans.
 		if !exclusive {

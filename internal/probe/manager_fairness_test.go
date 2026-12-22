@@ -2,6 +2,7 @@ package probe
 
 import (
 	"fmt"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -155,5 +156,64 @@ func TestPeriodicFairnessFullQueuePreservesTurn(t *testing.T) {
 	mgr.scanEgress()
 	if got := takePeriodicTask(t, mgr).key.hash; got != order[2] {
 		t.Fatal("rejected enqueue consumed the healthy revalidation turn")
+	}
+}
+
+func TestEgressStaleProbeRetry(t *testing.T) {
+	pool, order := fairnessPool(t, 1)
+	e, _ := pool.GetEntry(order[0])
+	e.CircuitOpenSince.Store(0)
+	ip := netip.MustParseAddr("203.0.113.1")
+	e.SetEgressIP(ip)
+	now := time.Now()
+	for _, tc := range []struct {
+		age  time.Duration
+		want string
+	}{{time.Hour - time.Nanosecond, "fresh"}, {time.Hour, "due"}, {2 * time.Hour, "expired"}, {17 * 24 * time.Hour, "expired"}} {
+		e.LastEgressUpdate.Store(now.Add(-tc.age).UnixNano())
+		if got := e.EgressFreshness(now, time.Hour); got != tc.want {
+			t.Errorf("age %v: %q", tc.age, got)
+		}
+	}
+	m := NewProbeManager(ProbeConfig{Pool: pool, Concurrency: 1})
+	defer m.Stop()
+	e.LastEgressUpdateAttempt.Store(now.Add(-16 * time.Minute).UnixNano())
+	m.scanEgress()
+	if got := takePeriodicTask(t, m).key.hash; got != order[0] {
+		t.Fatal("missed stale retry")
+	}
+	pool.UpdateNodeEgressIP(order[0], nil, nil)
+	if e.EgressFreshness(time.Now(), time.Hour) != "expired" {
+		t.Fatal("attempt upgraded success")
+	}
+	m.scanEgress()
+	pool.UpdateNodeEgressIP(order[0], &ip, nil)
+	if e.EgressFreshness(time.Now(), time.Hour) != "fresh" {
+		t.Fatal("same IP failed to refresh")
+	}
+	e.LastEgressUpdateAttempt.Store(now.Add(-16 * time.Minute).UnixNano())
+	m.scanEgress()
+	if m.taskQueue.normal.len() != 0 {
+		t.Fatal("retried too soon")
+	}
+}
+
+func TestEgressRecheckSuccessRequiresValidSample(t *testing.T) {
+	pool, order := fairnessPool(t, 1)
+	e, _ := pool.GetEntry(order[0])
+	old := netip.MustParseAddr("203.0.113.8")
+	e.SetEgressIP(old)
+	e.LastEgressUpdate.Store(time.Now().Add(-17 * 24 * time.Hour).UnixNano())
+	trace := "invalid"
+	m := NewProbeManager(ProbeConfig{Pool: pool, Concurrency: 4, Fetcher: func(node.Hash, string) ([]byte, time.Duration, error) { return []byte(trace), 0, nil }})
+	defer m.Stop()
+	m.probeEgress(order[0], e)
+	if e.LastEgressRecheckSuccess.Load() != 0 || e.GetEgressIP() != old {
+		t.Fatal("invalid response changed egress")
+	}
+	trace = "ip=203.0.113.9\nloc=US"
+	m.probeEgress(order[0], e)
+	if e.LastEgressRecheckSuccess.Load() == 0 || e.GetEgressIP().String() != "203.0.113.9" {
+		t.Fatal("missed changed egress on recheck")
 	}
 }

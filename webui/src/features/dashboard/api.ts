@@ -358,6 +358,7 @@ function normalizeHistoryLeaseLifetimeItem(raw: HistoryLeaseLifetimeResponse["it
     bucket_start: toString(raw.bucket_start),
     bucket_end: toString(raw.bucket_end),
     sample_count: toNumber(raw.sample_count),
+    incomplete: raw.incomplete === true,
     p1_ms: toNumber(raw.p1_ms),
     p5_ms: toNumber(raw.p5_ms),
     p50_ms: toNumber(raw.p50_ms),
@@ -481,6 +482,7 @@ async function getHistoryLeaseLifetime(platformId: string, window: TimeWindow): 
 async function getSnapshotNodePool(): Promise<SnapshotNodePool> {
   const data = await apiRequest<SnapshotNodePool>(`${basePath}/snapshots/node-pool`);
   return {
+    ...data,
     generated_at: toString(data.generated_at),
     total_nodes: toNumber(data.total_nodes),
     healthy_nodes: toNumber(data.healthy_nodes),
@@ -493,6 +495,7 @@ async function getSnapshotPlatformNodePool(platformId: string): Promise<Snapshot
   const query = new URLSearchParams({ platform_id: platformId });
   const data = await apiRequest<SnapshotPlatformNodePool>(`${basePath}/snapshots/platform-node-pool?${query.toString()}`);
   return {
+    ...data,
     generated_at: toString(data.generated_at),
     platform_id: toString(data.platform_id),
     routable_node_count: toNumber(data.routable_node_count),

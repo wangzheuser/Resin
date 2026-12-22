@@ -281,7 +281,7 @@ export function NodesPage() {
 
   const queryClient = useQueryClient();
 
-  const allRegions = useMemo(() => getAllRegions(), [locale]);
+  const allRegions = useMemo(() => getAllRegions(locale), [locale]);
 
   const platformsQuery = useQuery({
     queryKey: ["platforms", "all"],
@@ -962,6 +962,9 @@ export function NodesPage() {
                         <p>{t("分类时间")} · {formatDateTime(new Date(detailNode.egress_intel.checked_at * 1000).toISOString())}</p>
                       </>
                     ) : !detailNode.egress_intel?.public ? <p>{t("待判定")}</p> : null}
+                    <p>{t("出口采样时效")} · {t({
+                      fresh: "有效", due: "待补测", expired: "已过期", unknown: "未提供",
+                    }[detailNode.egress_freshness ?? "unknown"] ?? "未提供")}</p>
                     <p>{t("出口复测")} · {t({
                       stable: "两次采样一致", unverified: "采样失败或出口不一致",
                       expired: "已过期", pending: "待复测",

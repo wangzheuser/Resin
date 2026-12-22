@@ -76,14 +76,15 @@ type PublicData struct {
 }
 
 type PublicSourceStatus struct {
-	Source       string `json:"source"`
-	FetchedAt    int64  `json:"fetched_at,omitempty"`
-	DataAt       int64  `json:"data_at,omitempty"`
-	ExpiresAt    int64  `json:"expires_at,omitempty"`
-	IPv4         bool   `json:"ipv4"`
-	IPv6         bool   `json:"ipv6"`
-	State        string `json:"state"`
-	UpdateFailed bool   `json:"update_failed,omitempty"`
+	UpdateFailureKind string `json:"update_failure_kind,omitempty"`
+	Source            string `json:"source"`
+	FetchedAt         int64  `json:"fetched_at,omitempty"`
+	DataAt            int64  `json:"data_at,omitempty"`
+	ExpiresAt         int64  `json:"expires_at,omitempty"`
+	IPv4              bool   `json:"ipv4"`
+	IPv6              bool   `json:"ipv6"`
+	State             string `json:"state"`
+	UpdateFailed      bool   `json:"update_failed,omitempty"`
 }
 
 func NewPublicData(cacheDir string, download netutil.Downloader) *PublicData {
@@ -114,7 +115,7 @@ func (d *PublicData) Status() []PublicSourceStatus {
 	defer d.mu.RUnlock()
 	now := time.Now()
 	for _, feed := range publicFeeds {
-		row := PublicSourceStatus{Source: feed.name, State: "missing", UpdateFailed: d.lastError[feed.name] != ""}
+		row := PublicSourceStatus{Source: feed.name, State: "missing", UpdateFailed: d.lastError[feed.name] != "", UpdateFailureKind: d.lastError[feed.name]}
 		if snapshot, ok := d.snapshots[feed.name]; ok {
 			expires := snapshotExpiry(feed, snapshot)
 			row.FetchedAt, row.ExpiresAt = snapshot.at.Unix(), expires.Unix()
@@ -214,8 +215,9 @@ func (d *PublicData) run(ctx context.Context) {
 				if err == nil {
 					delete(d.lastError, feed.name)
 				} else if ctx.Err() == nil {
-					d.lastError[feed.name] = err.Error()
-					log.Printf("[public-egress] %s update: %v", feed.name, err)
+					kind := publicFailureKind(err)
+					d.lastError[feed.name] = kind
+					log.Printf("[public-egress] %s update failure: %s", feed.name, kind)
 				}
 				d.mu.Unlock()
 			})
@@ -229,6 +231,23 @@ func (d *PublicData) run(ctx context.Context) {
 	}
 }
 
+// Only bounded categories go to the API and logs, never download URLs.
+var (
+	errFeedDownload  = errors.New("download")
+	errFeedIntegrity = errors.New("checksum")
+	errFeedFormat    = errors.New("format")
+	errFeedExpired   = errors.New("stale")
+)
+
+func publicFailureKind(err error) string {
+	for _, kind := range []error{errFeedDownload, errFeedIntegrity, errFeedFormat, errFeedExpired} {
+		if errors.Is(err, kind) {
+			return kind.Error()
+		}
+	}
+	return "storage"
+}
+
 func (d *PublicData) update(ctx context.Context, feed publicFeed) error {
 	at := time.Now()
 	var raw []byte
@@ -239,22 +258,25 @@ func (d *PublicData) update(ctx context.Context, feed publicFeed) error {
 		raw, err = d.download.Download(ctx, feed.url)
 	}
 	if err != nil {
-		return err
+		return errors.Join(errFeedDownload, err)
 	}
 	if feed.name == "openasn" {
 		checksums, err := d.download.Download(ctx, openASNRelease+"SHA256SUMS")
 		if err != nil {
-			return err
+			return errors.Join(errFeedDownload, err)
 		}
 		sum := sha256.Sum256(raw)
 		want := hex.EncodeToString(sum[:]) + "  openasn.mmdb"
 		if !strings.Contains("\n"+string(checksums)+"\n", "\n"+want+"\n") {
-			return errors.New("OpenASN checksum mismatch")
+			return errFeedIntegrity
 		}
 	}
 	snapshot, err := decodePublicFeed(feed.name, raw, at)
 	if err != nil {
-		return err
+		return errors.Join(errFeedFormat, err)
+	}
+	if !time.Now().Before(snapshotExpiry(feed, snapshot)) {
+		return errFeedExpired
 	}
 	if err := os.MkdirAll(d.dir, 0o700); err != nil {
 		return err
@@ -275,10 +297,10 @@ func (d *PublicData) update(ctx context.Context, feed publicFeed) error {
 	defer d.mu.Unlock()
 	if old, ok := d.snapshots[feed.name]; ok {
 		if snapshotExpiry(feed, snapshot).Before(snapshotExpiry(feed, old)) {
-			return errors.New("source snapshot is older than the active snapshot")
+			return errFeedExpired
 		}
 		if feed.name == "tor" && len(old.byBits[1]) > 0 && len(snapshot.byBits[1]) == 0 && time.Now().Before(snapshotExpiry(feed, old)) {
-			return errors.New("Tor snapshot loses IPv6 coverage")
+			return errFeedFormat
 		}
 	}
 	if err := os.Rename(file.Name(), filepath.Join(d.dir, feed.name)); err != nil {

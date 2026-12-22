@@ -72,6 +72,9 @@ func TestPumpPreparedTunnelReader_HTTP2BodyClose(t *testing.T) {
 			_ = clientPeer.Close()
 			select {
 			case got := <-resultCh:
+				if !got.firstUpload.Observed || got.firstDownload.Observed != response {
+					t.Fatalf("missing or invented first bytes: %+v", got)
+				}
 				if got.netOK != response {
 					t.Fatalf("netOK=%v want=%v stage=%q err=%v", got.netOK, response, got.upstreamStage, got.upstreamErr)
 				}
@@ -340,5 +343,65 @@ func TestPumpPreparedTunnelReader_TrafficResetsIdleTimeout(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("max lifetime did not close tunnel")
+	}
+}
+
+func TestTunnelNeutralFeedbackKeepsRawResult(t *testing.T) {
+	for _, tc := range []struct {
+		stage        string
+		in, out      int64
+		ok           bool
+		wantFeedback int
+		wantOutcome  string
+	}{
+		{"connect_idle_timeout", 5, 6, false, 0, "policy_close"},
+		{"connect_max_lifetime", 5, 6, false, 0, "policy_close"},
+		{"connect_no_ingress_traffic", 0, 6, false, 0, "no_reply"},
+		{"connect_no_egress_traffic", 6, 0, false, 0, "one_way"},
+		{"connect_zero_traffic", 0, 0, false, 0, "zero_traffic"},
+		{"connect_upstream_to_client_copy", 5, 6, false, -1, "other"},
+		{"", 5, 6, true, 1, "bidirectional"},
+		{"", 5, 0, true, 0, "one_way"},
+	} {
+		l := newRequestLifecycleFromMetadata(NoOpEventEmitter{}, "", "CONNECT", ProxyTypeForward, true)
+		var feedback int
+		session := &preparedTunnel{recordResult: func(ok bool, kind string, strong bool) {
+			if ok {
+				feedback++
+			} else if strong {
+				feedback--
+			} else {
+				t.Fatal("unexpected health feedback")
+			}
+		}}
+		relay := tunnelRelayResult{netOK: tc.ok, upstreamStage: tc.stage, ingressBytes: tc.in, egressBytes: tc.out}
+		if !tc.ok {
+			relay.proxyErr = ErrUpstreamRequestFailed
+			relay.upstreamErr = io.ErrUnexpectedEOF
+		}
+		l.finishTunnel(session, relay)
+		l.finish()
+		if l.log.NetOK != tc.ok || l.log.UpstreamStage != tc.stage || feedback != tc.wantFeedback || l.finished.TunnelOutcome != tc.wantOutcome {
+			t.Fatalf("%+v: feedback=%d outcome=%q", tc, feedback, l.finished.TunnelOutcome)
+		}
+	}
+}
+
+type clientWriteErrorConn struct{ net.Conn }
+
+func (*clientWriteErrorConn) Write([]byte) (int, error) { return 0, errors.New("client write error") }
+
+func TestTunnelClientWriteFailureDoesNotBlameUpstream(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	server, source := net.Pipe()
+	defer source.Close()
+	session := &preparedTunnel{upstreamConn: server, recordResult: func(bool, string, bool) { t.Fatal("client write changed upstream health") }}
+	go func() { _, _ = source.Write([]byte("data")) }()
+	relay := pumpPreparedTunnelReader(&clientWriteErrorConn{client}, client, session, tunnelPumpOptions{requireBidirectionalTraffic: true, idleTimeout: time.Second})
+	l := newRequestLifecycleFromMetadata(NoOpEventEmitter{}, "", "CONNECT", ProxyTypeForward, true)
+	l.finishTunnel(session, relay)
+	if l.finished.TunnelOutcome != "client_close" || l.log.NetOK || l.log.UpstreamStage != "connect_upstream_to_client_copy" {
+		t.Fatalf("client error misattributed: %+v", relay)
 	}
 }

@@ -713,6 +713,7 @@ type PlatformSpecFilter struct {
 
 // NodeSummary is the API response for a node.
 type NodeSummary struct {
+	EgressFreshness                  string             `json:"egress_freshness,omitempty"`
 	NodeHash                         string             `json:"node_hash"`
 	CreatedAt                        string             `json:"created_at"`
 	Enabled                          bool               `json:"enabled"`
@@ -803,6 +804,7 @@ func (s *ControlPlaneService) nodeEntryToSummary(h node.Hash, entry *node.NodeEn
 	}
 	if s != nil && s.RuntimeCfg != nil {
 		if cfg := s.RuntimeCfg.Load(); cfg != nil {
+			ns.EgressFreshness = entry.EgressFreshness(time.Now(), time.Duration(cfg.MaxEgressTestInterval))
 			if avgMs, ok := node.AverageEWMAForDomainsMs(entry, cfg.LatencyAuthorities); ok {
 				ns.ReferenceLatencyMs = &avgMs
 			}

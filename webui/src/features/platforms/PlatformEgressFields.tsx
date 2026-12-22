@@ -14,7 +14,7 @@ export function PlatformEgressFields({ form, prefix }: { form: UseFormReturn<Pla
   const scoreError = form.formState.errors.max_risk_score?.message;
   const sources = useQuery({
     queryKey: ["public-egress-sources"],
-    queryFn: () => apiRequest<Array<{source: string; state: string; ipv4: boolean; ipv6: boolean; update_failed?: boolean}> | null>("/api/v1/egress-intel/sources"),
+    queryFn: () => apiRequest<Array<{source: string; state: string; ipv4: boolean; ipv6: boolean; update_failed?: boolean; update_failure_kind?: string}> | null>("/api/v1/egress-intel/sources"),
     refetchInterval: 60_000,
   });
   const preview = useMutation({
@@ -49,6 +49,13 @@ export function PlatformEgressFields({ form, prefix }: { form: UseFormReturn<Pla
         {sources.data?.length ? <p className="muted">{sources.data.map((source) => (
           `${source.source}: ${t(source.state === "ready" ? "有效" : source.state === "expired" ? "已过期" : "未加载")}${source.state === "ready" ? ` (${[source.ipv4 && "IPv4", source.ipv6 && "IPv6"].filter(Boolean).join("/")})` : ""}`
         )).join(" · ")}</p> : null}
+        {sources.data?.filter((source) => source.update_failed).map((source) => (
+          <p key={source.source} className="muted">
+            {source.source} · {t("更新失败")} · {t(({
+              checksum: "校验不符", download: "下载异常", format: "格式异常", stale: "源数据过旧", storage: "缓存写入异常",
+            } as Record<string, string>)[source.update_failure_kind ?? ""] ?? "未提供")}
+          </p>
+        ))}
       </div>
       <div className="field-group">
         <label className="field-label" htmlFor={`${prefix}-residential`}>{t("仅使用家宽出口")}</label>

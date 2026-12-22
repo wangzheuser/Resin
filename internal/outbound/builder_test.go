@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 
 	mDNS "github.com/miekg/dns"
 )
@@ -438,6 +440,16 @@ func TestSingboxBuilder_ParseShadowsocks(t *testing.T) {
 	}
 }
 
+var wireGuardLoopbackOptions = json.RawMessage(`{
+				"type":"wireguard",
+				"tag":"test-wg",
+				"server":"127.0.0.1",
+				"server_port":2480,
+				"local_address":["172.16.0.2/32","fd01::1/128"],
+				"private_key":"eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=",
+				"peer_public_key":"Cr8hWlKvtDt7nrvf+f0brNQQzabAqrjfBvas9pmowjo="
+			}`)
+
 func TestSingboxBuilder_ParseExtendedProtocols(t *testing.T) {
 	b := newTestSingboxBuilder(t)
 	defer b.Close()
@@ -471,16 +483,8 @@ func TestSingboxBuilder_ParseExtendedProtocols(t *testing.T) {
 			}`),
 		},
 		{
-			name: "wireguard",
-			raw: json.RawMessage(`{
-				"type":"wireguard",
-				"tag":"test-wg",
-				"server":"127.0.0.1",
-				"server_port":2480,
-				"local_address":["172.16.0.2/32","fd01::1/128"],
-				"private_key":"eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=",
-				"peer_public_key":"Cr8hWlKvtDt7nrvf+f0brNQQzabAqrjfBvas9pmowjo="
-			}`),
+			name:               "wireguard",
+			raw:                wireGuardLoopbackOptions,
 			missingFeatureHint: "WireGuard is not included in this build",
 		},
 		{
@@ -556,9 +560,25 @@ func TestSingboxBuilder_ParseExtendedProtocols(t *testing.T) {
 	}
 }
 
+// The WireGuard post-start stage resolves its peer even without a dial.
+type loopbackPeerDNS struct {
+	adapter.DNSRouter
+	lookups atomic.Int32
+}
+
+func (d *loopbackPeerDNS) Lookup(_ context.Context, domain string, _ adapter.DNSQueryOptions) ([]netip.Addr, error) {
+	if domain != "wg.example.com" {
+		return nil, errors.New("unexpected peer lookup")
+	}
+	d.lookups.Add(1)
+	return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+}
+
 func TestSingboxBuilder_ParseDomainServerProtocols(t *testing.T) {
 	b := newTestSingboxBuilder(t)
 	defer b.Close()
+	resolver := &loopbackPeerDNS{DNSRouter: b.dnsRouter}
+	service.MustRegister[adapter.DNSRouter](b.ctx, resolver)
 
 	cases := []struct {
 		name               string
@@ -624,6 +644,9 @@ func TestSingboxBuilder_ParseDomainServerProtocols(t *testing.T) {
 			}
 			if ob == nil {
 				t.Fatalf("Build(%s) returned nil outbound", tc.name)
+			}
+			if tc.name == "wireguard-domain" && resolver.lookups.Load() == 0 {
+				t.Error("WireGuard skipped peer resolution")
 			}
 			if closer, ok := ob.(io.Closer); ok {
 				if err := closer.Close(); err != nil {

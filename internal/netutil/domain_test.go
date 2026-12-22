@@ -32,6 +32,10 @@ func TestExtractDomain(t *testing.T) {
 
 		// Bare domain
 		{"example.com", "example.com"},
+		{"", ""},
+		{"::1", "::1"},
+		{"[localhost]", "localhost"},
+		{"//api.example.co.uk/path", "example.co.uk"},
 	}
 
 	for _, tt := range tests {

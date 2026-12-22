@@ -50,7 +50,7 @@ func randomRouteFiltered(
 	targetDomain string,
 	authorities []string,
 	p2cWindow time.Duration,
-	eligible func(node.Hash, *node.NodeEntry) bool,
+	eligible func(*node.NodeEntry) bool,
 ) (node.Hash, error) {
 	view := plat.View()
 	size := view.Size()
@@ -60,82 +60,65 @@ func randomRouteFiltered(
 
 	rng := randomRouteRNGPool.Get().(*rand.Rand)
 	defer randomRouteRNGPool.Put(rng)
-	if eligible != nil {
-		candidates := make([]node.Hash, 0, size)
-		view.Range(func(h node.Hash) bool {
-			entry, ok := pool.GetEntry(h)
-			if ok && eligible(h, entry) {
-				candidates = append(candidates, h)
-			}
-			return true
-		})
-		if len(candidates) == 0 {
-			return node.Zero, ErrNoAvailableNodes
-		}
-		if len(candidates) == 1 {
-			return candidates[0], nil
-		}
-		h1 := candidates[rng.IntN(len(candidates))]
-		h2 := h1
-		for h2 == h1 {
-			h2 = candidates[rng.IntN(len(candidates))]
-		}
-		lat1, lat2 := compareLatencies(h1, h2, pool, targetDomain, authorities, p2cWindow)
-		if calculateScore(h1, lat1, plat, stats, pool) < calculateScore(h2, lat2, plat, stats, pool) {
-			return h1, nil
-		}
-		return h2, nil
-	}
-
-	pick := func() (node.Hash, bool) {
-		return view.RandomPick(rng)
-	}
-
-	// Pick 1st candidate.
-	h1, ok1 := pick()
-	if !ok1 {
+	// A normal pick checks only the drawn pair, not every failure or every node.
+	h1, ok := view.RandomPick(rng)
+	if !ok {
 		return node.Zero, ErrNoAvailableNodes
 	}
-
-	// If view has one node, use it directly.
 	if size == 1 {
 		return h1, nil
 	}
-
-	// Pick 2nd candidate; best-effort to make it distinct.
-	h2, ok2 := pick()
-	if !ok2 {
-		return h1, nil
-	}
-	if h2 == h1 {
-		for i := 0; i < 3; i++ {
-			candidate, ok := pick()
-			if !ok {
-				break
-			}
-			if candidate != h1 {
-				h2 = candidate
-				break
-			}
-		}
-		if h2 == h1 {
+	h2 := h1
+	for attempt := 0; attempt < 4 && h2 == h1; attempt++ {
+		h2, ok = view.RandomPick(rng)
+		if !ok {
 			return h1, nil
 		}
 	}
-
-	// Determine effective latency for comparison.
-	lat1, lat2 := compareLatencies(h1, h2, pool, targetDomain, authorities, p2cWindow)
-
-	// Calculate scores.
-	s1 := calculateScore(h1, lat1, plat, stats, pool)
-	s2 := calculateScore(h2, lat2, plat, stats, pool)
-
-	// Lower score is better.
-	selected := h2 // favor h2 on tie
-	if s1 < s2 {
-		selected = h1
+	if h1 == h2 && eligible == nil {
+		return h1, nil
 	}
-	return selected, nil
+	e1, _ := pool.GetEntry(h1)
+	e2, _ := pool.GetEntry(h2)
+	if eligible != nil && (e1 == nil || e2 == nil || !eligible(e1) || !eligible(e2)) {
+		// Sample two distinct eligible nodes without allocating a full-view slice.
+		n := 0
+		view.Range(func(h node.Hash) bool {
+			e, ok := pool.GetEntry(h)
+			if !ok || !eligible(e) {
+				return true
+			}
+			n++
+			j := rng.IntN(n)
+			switch j {
+			case 0:
+				if n == 2 {
+					h2, e2 = h1, e1
+				}
+				h1, e1 = h, e
+			case 1:
+				h2, e2 = h, e
+			}
+			return true
+		})
+		if n == 0 {
+			return node.Zero, ErrNoAvailableNodes
+		}
+		if n == 1 {
+			return h1, nil
+		}
+	}
+	if h1 == h2 {
+		return h1, nil
+	}
+	var lat1, lat2 time.Duration
+	if plat.AllocationPolicy != platform.AllocationPolicyPreferIdleIP {
+		lat1, lat2 = compareLatencies(e1, e2, targetDomain, authorities, p2cWindow)
+	}
+	if calculateScore(e1, lat1, plat, stats) < calculateScore(e2, lat2, plat, stats) {
+		return h1, nil
+	}
+	return h2, nil
 }
 
 // compareLatencies determines the latency values for h1 and h2.
@@ -144,15 +127,12 @@ func randomRouteFiltered(
 // 2. Common authority domains present in both and recent.
 // 3. Fallback to 0 (empty) for both.
 func compareLatencies(
-	h1, h2 node.Hash,
-	pool PoolAccessor,
+	e1, e2 *node.NodeEntry,
 	target string,
 	authorities []string,
 	window time.Duration,
 ) (time.Duration, time.Duration) {
-	e1, ok1 := pool.GetEntry(h1)
-	e2, ok2 := pool.GetEntry(h2)
-	if !ok1 || !ok2 || e1.LatencyTable == nil || e2.LatencyTable == nil {
+	if e1 == nil || e2 == nil || e1.LatencyTable == nil || e2.LatencyTable == nil {
 		return 0, 0
 	}
 
@@ -183,17 +163,14 @@ func isRecent(t time.Time, now time.Time, window time.Duration) bool {
 // calculateScore computes the score for a node based on platform allocation policy.
 // Lower is better.
 func calculateScore(
-	h node.Hash,
+	entry *node.NodeEntry,
 	latency time.Duration,
 	plat *platform.Platform,
 	stats *IPLoadStats,
-	pool PoolAccessor,
 ) float64 {
-	entry, _ := pool.GetEntry(h)
-	// If entry is nil (race), treat as high load/latency?
-	// But we hold ref via pool, only deletion removes it.
-	// Assuming existence since we just picked it from view.
-
+	if latency > 0 && plat.AllocationPolicy == platform.AllocationPolicyPreferLowLatency {
+		return float64(latency)
+	}
 	// Lease count from stats.
 	var leaseCount int64
 	if entry != nil {
@@ -204,20 +181,8 @@ func calculateScore(
 	}
 
 	// If latency is 0 (empty/incompatible), score = LeaseCount strictly.
-	if latency <= 0 {
+	if latency <= 0 || plat.AllocationPolicy == platform.AllocationPolicyPreferIdleIP {
 		return float64(leaseCount)
 	}
-
-	// Policy-based scoring.
-	switch plat.AllocationPolicy {
-	case platform.AllocationPolicyPreferLowLatency:
-		return float64(latency)
-	case platform.AllocationPolicyPreferIdleIP:
-		return float64(leaseCount)
-	case platform.AllocationPolicyBalanced:
-		fallthrough
-	default:
-		// (LeaseCount + 1) * Latency
-		return float64(leaseCount+1) * float64(latency)
-	}
+	return float64(leaseCount+1) * float64(latency)
 }

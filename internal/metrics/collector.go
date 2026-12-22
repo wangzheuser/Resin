@@ -241,39 +241,3 @@ func snapshot(ct *counters) CountersSnapshot {
 	}
 	return s
 }
-
-// swapLatencyBuckets atomically swaps each bucket counter to 0
-// and returns the deltas since last swap.
-func swapLatencyBuckets(ct *counters) []int64 {
-	deltas := make([]int64, len(ct.latencyBuckets))
-	for i := range ct.latencyBuckets {
-		deltas[i] = ct.latencyBuckets[i].Swap(0)
-	}
-	return deltas
-}
-
-// SwapLatencyBuckets atomically drains the global latency histogram, returning
-// per-bucket counts accumulated since the last call. The counters are reset to 0
-// so the next call only captures new samples.
-func (c *Collector) SwapLatencyBuckets() []int64 {
-	return swapLatencyBuckets(c.global)
-}
-
-// PlatformSwapLatencyBuckets does the same for a specific platform.
-func (c *Collector) PlatformSwapLatencyBuckets(platformID string) ([]int64, bool) {
-	v, ok := c.platform.Load(platformID)
-	if !ok {
-		return nil, false
-	}
-	return swapLatencyBuckets(v.(*counters)), true
-}
-
-// PlatformSwapAll atomically drains latency histograms for all known platforms.
-func (c *Collector) PlatformSwapAll() map[string][]int64 {
-	result := make(map[string][]int64)
-	c.platform.Range(func(key, value any) bool {
-		result[key.(string)] = swapLatencyBuckets(value.(*counters))
-		return true
-	})
-	return result
-}
