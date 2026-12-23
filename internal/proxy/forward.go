@@ -446,6 +446,9 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if hasRoute {
 			recordPassiveResultAsync(p.health, route, false)
+			if status, ok := extractHTTPStatusCode(err); ok {
+				p.router.RecordHandshakeStatus(route, status)
+			}
 			detail := summarizeUpstreamError(err)
 			if shouldRecordTargetEgressFailure(detail) {
 				opened := p.router.RecordTargetEgressFailure(

@@ -322,7 +322,7 @@ func TestPumpPreparedTunnelReader_TrafficResetsIdleTimeout(t *testing.T) {
 		resultCh <- pumpPreparedTunnelReader(clientConn, clientConn, &preparedTunnel{
 			upstreamConn: upstreamConn,
 			recordResult: func(bool, string, bool) {},
-		}, tunnelPumpOptions{idleTimeout: 100 * time.Millisecond, maxLifetime: 180 * time.Millisecond})
+		}, tunnelPumpOptions{idleTimeout: 120 * time.Millisecond, maxLifetime: 150 * time.Millisecond})
 	}()
 
 	for i := 0; i < 3; i++ {
@@ -403,5 +403,16 @@ func TestTunnelClientWriteFailureDoesNotBlameUpstream(t *testing.T) {
 	l.finishTunnel(session, relay)
 	if l.finished.TunnelOutcome != "client_close" || l.log.NetOK || l.log.UpstreamStage != "connect_upstream_to_client_copy" {
 		t.Fatalf("client error misattributed: %+v", relay)
+	}
+}
+
+func TestIdleClosePreservesCauseWithoutTraffic(t *testing.T) {
+	client, c := net.Pipe()
+	defer c.Close()
+	up, u := net.Pipe()
+	defer u.Close()
+	got := pumpPreparedTunnelReader(client, client, &preparedTunnel{upstreamConn: up}, tunnelPumpOptions{idleTimeout: 30 * time.Millisecond, maxLifetime: time.Second, requireBidirectionalTraffic: true})
+	if got.upstreamStage != "connect_idle_timeout" {
+		t.Fatalf("lost timeout: %s", got.upstreamStage)
 	}
 }

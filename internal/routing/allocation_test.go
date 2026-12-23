@@ -384,3 +384,104 @@ func TestAllocationCircuitOutsideViewDoesNotScan(t *testing.T) {
 		t.Fatalf("unrelated exit triggered %d lookups for one P2C pick", counter.getCalls)
 	}
 }
+
+func TestHandshakePreference(t *testing.T) {
+	for _, policy := range []platform.AllocationPolicy{"BALANCED", "PREFER_LOW_LATENCY", "PREFER_IDLE_IP", "PREFER_UNUSED_IP", "ROUND_ROBIN_IP", "RANDOM_IP", "LEAST_CONNECTIONS"} {
+		r, _, p := allocationFixture(t, policy, 1, 1, 1)
+		now := time.Unix(1000, 0)
+		r.targetEgress = newTargetEgressCircuitTracker(func() time.Time { return now }, 16)
+		bad, u, err := r.AcquireRoute(p.Name, "first", "example.org", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.Release()
+		r.RecordHandshakeStatus(bad, 200)
+		if !r.DeleteLeaseIfMatch(p.ID, "first", bad.NodeHash, bad.EgressIP) {
+			t.Fatal("lease missing")
+		}
+		others := map[netip.Addr]struct{}{}
+		for i := 0; i < 120; i++ {
+			v, use, e := r.AcquireRoute(p.Name, strconv.Itoa(i), "example.org", nil)
+			if e != nil || v.NodeHash == bad.NodeHash {
+				t.Fatalf("%s chose failed node: %v", policy, e)
+			}
+			use.Release()
+			others[v.EgressIP] = struct{}{}
+		}
+		if len(others) != 2 {
+			t.Fatalf("%s: %d alternatives", policy, len(others))
+		}
+		v, err := r.RouteRequestExcluding(p.Name, "", "example.org", others)
+		if err != nil || v.NodeHash != bad.NodeHash {
+			t.Fatalf("lost last eligible: %v", err)
+		}
+		now = now.Add(2 * time.Minute)
+		if r.targetEgress.deferredNode(p.ID, bad.NodeHash, bad.EgressIP, "example.org") {
+			t.Fatal("not restored")
+		}
+	}
+}
+
+func TestHandshakeBackoffScope(t *testing.T) {
+	r, _, p := allocationFixture(t, platform.AllocationPolicyPreferUnusedIP, 1, 1)
+	now := time.Unix(1000, 0)
+	r.targetEgress = newTargetEgressCircuitTracker(func() time.Time { return now }, 16)
+	v, err := r.RouteRequest(p.Name, "", "example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []int{0, 101, 200, 301, 403, 404, 429, 503} {
+		r.RecordHandshakeStatus(v, code)
+		active := code != 0 && code != 101
+		if r.targetEgress.deferredNode(p.ID, v.NodeHash, v.EgressIP, "example.org") != active || r.targetEgress.deferredNode("other", v.NodeHash, v.EgressIP, "example.org") {
+			t.Fatalf("scope: %d", code)
+		}
+		now = now.Add(31 * time.Second)
+		if r.targetEgress.deferredNode(p.ID, v.NodeHash, v.EgressIP, "example.org") != (active && code != 429) {
+			t.Fatalf("delay: %d", code)
+		}
+		now = now.Add(2 * time.Minute)
+		if r.TargetEgressStats().DeferredHandshakeNodes != 0 {
+			t.Fatal("expired node retained")
+		}
+	}
+}
+
+func TestRecoverySpreadSoftFallbackAndReset(t *testing.T) {
+	r, _, p := allocationFixture(t, platform.AllocationPolicyPreferUnusedIP, 1, 1)
+	now := time.Unix(1000, 0)
+	tr := newTargetEgressCircuitTracker(func() time.Time { return now }, 8)
+	r.targetEgress = tr
+	bad, e := r.RouteRequest(p.Name, "", "example.org")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 2; i++ {
+		r.RecordTargetEgressFailure(bad, "example.org", "timeout")
+		if !r.RecordTargetEgressFailure(bad, "example.org", "timeout") {
+			t.Fatal("not open")
+		}
+		now = now.Add(targetEgressOpenDuration)
+		if tr.isOpenDomain(p.ID, bad.EgressIP, "example.org") {
+			t.Fatal("hard limit extended")
+		}
+	}
+	now = now.Add(time.Minute)
+	for range 10 {
+		other, e := r.RouteRequest(p.Name, "", "example.org")
+		if e != nil || other.EgressIP == bad.EgressIP {
+			t.Fatal("failed to prefer alternative")
+		}
+		last, e := r.RouteRequestExcluding(p.Name, "", "example.org", map[netip.Addr]struct{}{other.EgressIP: {}})
+		if e != nil || last.EgressIP != bad.EgressIP {
+			t.Fatal("soft suppression removed last eligible exit")
+		}
+	}
+	if tr.deferredNode(p.ID, bad.NodeHash, bad.EgressIP, "elsewhere.org") {
+		t.Fatal("unrelated target deferred")
+	}
+	r.RecordTargetEgressSuccess(bad, "example.org")
+	if tr.deferredNode(p.ID, bad.NodeHash, bad.EgressIP, "example.org") {
+		t.Fatal("success did not restore preference")
+	}
+}

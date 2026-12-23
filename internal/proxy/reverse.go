@@ -470,6 +470,9 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			lifecycle.setHTTPStatus(proxyErr.HTTPCode)
 			if hasRoute {
 				recordPassiveResultAsync(p.health, route, false)
+				if status, ok := extractHTTPStatusCode(err); ok {
+					p.router.RecordHandshakeStatus(route, status)
+				}
 			}
 			writeProxyError(rw, proxyErr)
 		},

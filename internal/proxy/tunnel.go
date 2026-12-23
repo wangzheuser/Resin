@@ -254,6 +254,9 @@ func prepareConnectTunnel(
 			}
 			detail := summarizeUpstreamError(err)
 			recordPassiveResultAsync(deps.health, routed.Route, false)
+			if status, ok := extractHTTPStatusCode(err); ok {
+				deps.router.RecordHandshakeStatus(routed.Route, status)
+			}
 			if shouldRecordTargetEgressFailure(detail) {
 				deps.router.RecordTargetEgressFailure(routed.Route, target, detail.Kind)
 			}
@@ -449,29 +452,27 @@ func pumpPreparedTunnelReader(
 	watchdogWG.Add(1)
 	go func() {
 		defer watchdogWG.Done()
-		interval := opts.idleTimeout / 2
-		if interval < 100*time.Millisecond {
-			interval = 100 * time.Millisecond
-		}
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		startedAt := now
+		timer := time.NewTimer(min(opts.idleTimeout, opts.maxLifetime))
+		defer timer.Stop()
 		for {
 			select {
 			case <-watchdogDone:
 				return
-			case current := <-ticker.C:
-				last := time.Unix(0, lastActivity.Load())
-				if current.Sub(startedAt) >= opts.maxLifetime {
-					closeBoth()
+			case <-timer.C:
+				current := time.Now()
+				left := opts.maxLifetime - current.Sub(now)
+				idle := opts.idleTimeout - current.Sub(time.Unix(0, lastActivity.Load()))
+				if left > 0 && idle > 0 {
+					timer.Reset(min(left, idle))
+					continue
+				}
+				if left <= 0 {
 					timeoutCh <- "connect_max_lifetime"
-					return
-				}
-				if current.Sub(last) >= opts.idleTimeout {
-					closeBoth()
+				} else {
 					timeoutCh <- "connect_idle_timeout"
-					return
 				}
+				closeBoth()
+				return
 			}
 		}
 	}()
@@ -524,6 +525,8 @@ func pumpPreparedTunnelReader(
 		result.proxyErr = ErrUpstreamRequestFailed
 		result.upstreamStage = timeoutStage
 		result.upstreamErr = context.DeadlineExceeded
+		// Closing both pipes can cause secondary copy errors. Keep the original cause.
+		return result
 	default:
 	}
 	switch {
@@ -601,6 +604,8 @@ func (l *requestLifecycle) finishTunnel(session *preparedTunnel, relay tunnelRel
 	case "connect_idle_timeout", "connect_max_lifetime":
 		if both {
 			l.finished.TunnelOutcome = "policy_close"
+		} else if relay.egressBytes > 0 && relay.ingressBytes == 0 {
+			l.finished.TunnelOutcome = "no_reply"
 		}
 		return
 	case "connect_no_ingress_traffic", "connect_no_egress_traffic", "connect_zero_traffic", "connect_client_prefetch_drain":

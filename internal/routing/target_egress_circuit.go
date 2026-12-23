@@ -4,11 +4,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"log"
+	"math/rand/v2"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Resinat/Resin/internal/netutil"
+	"github.com/Resinat/Resin/internal/node"
 )
 
 const (
@@ -25,10 +28,12 @@ type targetEgressCircuitKey struct {
 }
 
 type targetEgressCircuitState struct {
-	failureCount int
-	windowStart  time.Time
-	openUntil    time.Time
-	lastAccess   time.Time
+	failureCount      int
+	windowStart       time.Time
+	openUntil         time.Time
+	preferOthersUntil time.Time
+	repeatDelay       time.Duration
+	lastAccess        time.Time
 }
 
 type failedLeaseEgress struct {
@@ -38,18 +43,68 @@ type failedLeaseEgress struct {
 
 // TargetEgressStats is the current in-memory target-egress circuit snapshot.
 type TargetEgressStats struct {
-	FailoverCanceled  uint64
-	ShadowWindows     uint64
-	ShadowHits        uint64
-	ShadowNetOK       uint64
-	ShadowNoIngress   uint64
-	Open              int
-	FailoverAttempts  uint64
-	FailoverSuccesses uint64
-	FailoverFailures  uint64
+	DeferredHandshakeNodes int
+	FailoverCanceled       uint64
+	ShadowWindows          uint64
+	ShadowHits             uint64
+	ShadowNetOK            uint64
+	ShadowNoIngress        uint64
+	Open                   int
+	FailoverAttempts       uint64
+	FailoverSuccesses      uint64
+	FailoverFailures       uint64
+}
+
+type handshakeKey struct {
+	platform string
+	hash     node.Hash
+}
+
+// RecordHandshakeStatus temporarily prefers other nodes on new allocations.
+// A failed WS upgrade implicates the tunnel endpoint, not its shared exit IP.
+func (r *Router) RecordHandshakeStatus(route RouteResult, status int) {
+	if r == nil || route.NodeHash == node.Zero || route.PlatformID == "" {
+		return
+	}
+	// Only ws.StatusError reaches here, never a normal HTTP response.
+	// Even a 200 is a failed upgrade: the endpoint must switch protocols.
+	if status < 100 || status > 599 || status == 101 {
+		return
+	}
+	delay := targetEgressOpenDuration
+	if status == 429 {
+		delay = targetEgressFailureWindow
+	}
+	t := r.targetEgress
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	key := handshakeKey{route.PlatformID, route.NodeHash}
+	if now.Before(t.handshakes[key]) {
+		return
+	}
+	if len(t.handshakes) >= t.maxEntries {
+		t.cleanupLocked(now)
+	}
+	if len(t.handshakes) < t.maxEntries {
+		t.handshakes[key] = now.Add(delay)
+		t.hasDeferred.Store(true)
+	}
+}
+
+func (t *targetEgressCircuitTracker) deferredNode(platform string, h node.Hash, ip netip.Addr, domain string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	until := t.handshakes[handshakeKey{platform, h}]
+	if state, ok := t.entries[targetEgressCircuitKey{platformID: platform, egressIP: ip, targetDomain: domain}]; ok && state.preferOthersUntil.After(until) {
+		until = state.preferOthersUntil
+	}
+	return !until.IsZero() && t.now().Before(until)
 }
 
 type targetEgressCircuitTracker struct {
+	hasDeferred       atomic.Bool
+	handshakes        map[handshakeKey]time.Time
 	mu                sync.Mutex
 	now               func() time.Time
 	maxEntries        int
@@ -78,6 +133,7 @@ func newTargetEgressCircuitTracker(now func() time.Time, maxEntries int) *target
 	return &targetEgressCircuitTracker{
 		now:          now,
 		maxEntries:   maxEntries,
+		handshakes:   make(map[handshakeKey]time.Time),
 		entries:      make(map[targetEgressCircuitKey]targetEgressCircuitState),
 		failedLeases: make(map[string]failedLeaseEgress),
 		shadow:       make(map[targetEgressCircuitKey]shadowFailures),
@@ -100,6 +156,7 @@ func (t *targetEgressCircuitTracker) markFailedLeaseEgress(platformID, account s
 	for len(t.failedLeases) > t.maxEntries {
 		var oldestKey string
 		var oldest time.Time
+
 		for key, state := range t.failedLeases {
 			if oldest.IsZero() || state.expiresAt.Before(oldest) {
 				oldestKey = key
@@ -155,6 +212,10 @@ func (t *targetEgressCircuitTracker) recordFailure(platformID string, egressIP n
 	defer t.mu.Unlock()
 	t.cleanupLocked(now)
 	state := t.entries[key]
+	// In-flight attempts must not extend an active cooldown.
+	if now.Before(state.openUntil) {
+		return false
+	}
 	state.lastAccess = now
 	if state.windowStart.IsZero() || now.Sub(state.windowStart) > targetEgressFailureWindow {
 		state.windowStart = now
@@ -165,6 +226,13 @@ func (t *targetEgressCircuitTracker) recordFailure(platformID string, egressIP n
 	opened := false
 	if state.failureCount >= 2 {
 		state.openUntil = now.Add(targetEgressOpenDuration)
+		// Stagger re-entry after the hard deadline. Only new allocations with
+		// alternatives wait longer; a successful transfer clears this history.
+		if !state.preferOthersUntil.IsZero() {
+			state.repeatDelay = min(state.repeatDelay+targetEgressOpenDuration, 3*targetEgressOpenDuration)
+		}
+		state.preferOthersUntil = state.openUntil.Add(state.repeatDelay + rand.N(targetEgressOpenDuration))
+		t.hasDeferred.Store(true)
 		state.failureCount = 0
 		state.windowStart = time.Time{}
 		opened = true
@@ -192,7 +260,12 @@ func (t *targetEgressCircuitTracker) recordSuccess(platformID string, egressIP n
 		return
 	}
 	t.mu.Lock()
-	_, existed := t.entries[key]
+	state, existed := t.entries[key]
+	// A successful transfer finishing during the cooldown predates the open.
+	if existed && t.now().Before(state.openUntil) {
+		t.mu.Unlock()
+		return
+	}
 	delete(t.entries, key)
 	t.mu.Unlock()
 	if existed {
@@ -273,11 +346,12 @@ func (t *targetEgressCircuitTracker) snapshot() TargetEgressStats {
 		}
 	}
 	return TargetEgressStats{
-		Open:              open,
-		FailoverAttempts:  t.failoverAttempts,
-		FailoverSuccesses: t.failoverSuccesses,
-		FailoverFailures:  t.failoverFailures,
-		FailoverCanceled:  t.failoverCanceled, ShadowWindows: t.shadowWindows, ShadowHits: t.shadowHits, ShadowNetOK: t.shadowNetOK, ShadowNoIngress: t.shadowNoIngress,
+		DeferredHandshakeNodes: len(t.handshakes),
+		Open:                   open,
+		FailoverAttempts:       t.failoverAttempts,
+		FailoverSuccesses:      t.failoverSuccesses,
+		FailoverFailures:       t.failoverFailures,
+		FailoverCanceled:       t.failoverCanceled, ShadowWindows: t.shadowWindows, ShadowHits: t.shadowHits, ShadowNetOK: t.shadowNetOK, ShadowNoIngress: t.shadowNoIngress,
 	}
 }
 
@@ -298,11 +372,21 @@ func (t *targetEgressCircuitTracker) recordFailover(success *bool) {
 }
 
 func (t *targetEgressCircuitTracker) cleanupLocked(now time.Time) {
+	for k, until := range t.handshakes {
+		if !now.Before(until) {
+			delete(t.handshakes, k)
+		}
+	}
+	deferred := len(t.handshakes) != 0
 	for key, state := range t.entries {
+		if now.Before(state.preferOthersUntil) {
+			deferred = true
+		}
 		if now.Sub(state.lastAccess) > targetEgressEntryTTL {
 			delete(t.entries, key)
 		}
 	}
+	t.hasDeferred.Store(deferred)
 	for key, state := range t.failedLeases {
 		if !now.Before(state.expiresAt) {
 			delete(t.failedLeases, key)

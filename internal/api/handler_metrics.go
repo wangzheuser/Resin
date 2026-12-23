@@ -486,7 +486,7 @@ func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
 			"egress_ip_count":         stats.EgressIPCount(),
 			"healthy_egress_ip_count": stats.UniqueHealthyEgressIPCount(),
 		}
-		if provider, ok := stats.(interface {
+		if provider, ok := mgr.LiveStats().(interface {
 			InboundStats() (int, int, int, uint64)
 		}); ok {
 			limit, current, peak, rejected := provider.InboundStats()
@@ -495,7 +495,7 @@ func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
 			response["inbound_admitted_peak"] = peak
 			response["inbound_rejected_limit_total"] = rejected
 		}
-		addEgressAgeStats(response, stats, "")
+		addEgressAgeStats(response, mgr.LiveStats(), "")
 		depth, dropped, partial := mgr.LeaseSampleStats()
 		response["lease_sample_queue_depth"] = depth
 		response["lease_samples_dropped_total"] = dropped
@@ -503,11 +503,12 @@ func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
 
 		response["tunnel_outcomes"] = mgr.TunnelOutcomes()
 		response["connect_phases"] = mgr.ConnectPhaseStats()
-		if targetStats, ok := stats.(interface {
+		if targetStats, ok := mgr.LiveStats().(interface {
 			TargetEgressCircuitStats() routing.TargetEgressStats
 		}); ok {
 			v := targetStats.TargetEgressCircuitStats()
 			response["target_egress_circuit_open"] = v.Open
+			response["handshake_deferred_nodes"] = v.DeferredHandshakeNodes
 			response["route_failover_attempts"] = v.FailoverAttempts
 			response["route_failover_successes"] = v.FailoverSuccesses
 			response["route_failover_failures"] = v.FailoverFailures
@@ -546,7 +547,7 @@ func HandleSnapshotPlatformNodePool(mgr *metrics.Manager) http.Handler {
 			"routable_node_count": routable,
 			"egress_ip_count":     egressCount,
 		}
-		addEgressAgeStats(response, stats, platformID)
+		addEgressAgeStats(response, mgr.LiveStats(), platformID)
 		WriteJSON(w, http.StatusOK, response)
 	})
 }

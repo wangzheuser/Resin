@@ -37,8 +37,8 @@ func TestTargetEgressCircuitTracksDomainAndExpires(t *testing.T) {
 		t.Fatal("success for another domain must not reset ATXP")
 	}
 	tracker.recordSuccess("plat", ip, "llm.atxp.ai:443")
-	if tracker.isOpenDomain("plat", ip, netutil.ExtractDomain("llm.atxp.ai:443")) {
-		t.Fatal("success for the same domain must reset its circuit")
+	if !tracker.isOpenDomain("plat", ip, netutil.ExtractDomain("llm.atxp.ai:443")) {
+		t.Fatal("in-flight success reset an active circuit")
 	}
 
 	tracker.recordFailure("plat", ip, "llm.atxp.ai:443", "timeout")
@@ -215,5 +215,27 @@ func TestTargetEgressShadowDoesNotChangeRouting(t *testing.T) {
 	r.RecordFailoverCanceled()
 	if s := r.TargetEgressStats(); s.FailoverAttempts != s.FailoverCanceled || s.FailoverCanceled != 1 {
 		t.Fatalf("bad retry totals: %+v", s)
+	}
+}
+
+func TestCircuitInflightFeedbackDoesNotMoveDeadline(t *testing.T) {
+	now := time.Unix(1000, 0)
+	tr := newTargetEgressCircuitTracker(func() time.Time { return now }, 8)
+	ip := netip.MustParseAddr("192.0.2.1")
+	fail := func() bool { return tr.recordFailure("p", ip, "example.org", "timeout") }
+	if fail() || !fail() {
+		t.Fatal("expected one open")
+	}
+	now = now.Add(time.Minute)
+	if fail() || fail() {
+		t.Fatal("duplicate open")
+	}
+	tr.recordSuccess("p", ip, "example.org")
+	if !tr.isOpenDomain("p", ip, "example.org") {
+		t.Fatal("early reset")
+	}
+	now = now.Add(time.Minute)
+	if tr.isOpenDomain("p", ip, "example.org") {
+		t.Fatal("extended cooldown")
 	}
 }

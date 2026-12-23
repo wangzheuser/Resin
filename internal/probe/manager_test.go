@@ -755,6 +755,139 @@ func TestQueuedAsyncProbe_SkipsNodeDisabledBeforeExecution(t *testing.T) {
 	}
 }
 
+func TestPeriodicProbeReschedulesNodeAfterSubscriptionReenabled(t *testing.T) {
+	subMgr := topology.NewSubscriptionManager()
+	sub := subscription.NewSubscription("sub1", "sub1", "url", true, false)
+	subMgr.Register(sub)
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		SubLookup:              subMgr.Lookup,
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	raw := []byte(`{"type":"periodic-disabled-after-enqueue"}`)
+	hash := node.HashFromRawOptions(raw)
+	pool.AddNodeFromSub(hash, raw, "sub1")
+	sub.ManagedNodes().StoreNode(hash, subscription.ManagedNode{Tags: []string{"tag"}})
+	entry, ok := pool.GetEntry(hash)
+	if !ok {
+		t.Fatal("entry not found")
+	}
+	storeOutbound(entry)
+	var calls atomic.Int32
+	mgr := NewProbeManager(ProbeConfig{
+		Pool:        pool,
+		Concurrency: 1,
+		Fetcher: func(_ node.Hash, _ string) ([]byte, time.Duration, error) {
+			calls.Add(1)
+			return []byte("ip=198.51.100.2"), 10 * time.Millisecond, nil
+		},
+	})
+	defer mgr.Stop()
+
+	// The first scan enqueues the due probe and removes it from the ready heap.
+	mgr.scanEgress()
+	queued, ok := mgr.taskQueue.Dequeue()
+	if !ok || queued.key.hash != hash {
+		t.Fatal("periodic probe was not queued")
+	}
+	state, ok := mgr.markTaskRunning(queued.key)
+	if !ok {
+		t.Fatal("periodic task did not enter running state")
+	}
+
+	// Match the worker path: disable after dequeue, then execute/finish/refresh.
+	sub.SetEnabled(false)
+	mgr.executeTask(queued)
+	mgr.finishTask(queued.key, state)
+	mgr.refreshPeriodicNode(hash)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("disabled task executed fetcher %d times", got)
+	}
+	if !mgr.periodicScheduler.nodes[hash].gated {
+		t.Fatal("disabled node was not gated")
+	}
+
+	// The next refresh must immediately ungate the now-enabled node.
+	sub.SetEnabled(true)
+	mgr.refreshPeriodicNode(hash)
+	mgr.scanEgress()
+	if got := mgr.taskQueue.normal.len(); got != 1 {
+		t.Fatalf("re-enabled node queued probes = %d, want 1", got)
+	}
+	if task := takePeriodicTask(t, mgr); task.key.hash != hash {
+		t.Fatalf("re-enabled node = %s, want %s", task.key.hash.Hex(), hash.Hex())
+	}
+}
+
+func TestProbeTaskStateDeletionLinearizesWithEnqueue(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 1,
+		MaxConsecutiveFailures: func() int { return 3 },
+	})
+	raw := []byte(`{"type":"task-state-delete-linearization"}`)
+	hash := node.HashFromRawOptions(raw)
+	pool.AddNodeFromSub(hash, raw, "sub1")
+	mgr := NewProbeManager(ProbeConfig{Pool: pool, Concurrency: 1})
+	defer mgr.Stop()
+	key := probeTaskKey{hash: hash, kind: probeTaskKindEgress}
+
+	for round := 0; round < 100; round++ {
+		if outcome := mgr.enqueueProbeWithFollowUp(hash, key.kind, probePriorityNormal, true); outcome != probeEnqueueAccepted {
+			t.Fatalf("round %d: initial enqueue outcome = %v", round, outcome)
+		}
+		task, ok := mgr.taskQueue.Dequeue()
+		if !ok {
+			t.Fatalf("round %d: task dequeue failed", round)
+		}
+		state, ok := mgr.markTaskRunning(task.key)
+		if !ok {
+			t.Fatalf("round %d: task did not enter running state", round)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 16; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				mgr.enqueueProbeWithFollowUp(hash, key.kind, probePriorityNormal, true)
+			}()
+		}
+		close(start)
+		mgr.finishTask(key, state)
+		wg.Wait()
+
+		// Every token still in the queue must resolve to its current task state.
+		for drain := 0; drain < 4; drain++ {
+			mgr.taskQueue.mu.Lock()
+			pending := mgr.taskQueue.high.len() + mgr.taskQueue.normal.len()
+			mgr.taskQueue.mu.Unlock()
+			if pending == 0 {
+				break
+			}
+			task, ok := mgr.taskQueue.Dequeue()
+			if !ok {
+				t.Fatalf("round %d: queued token disappeared", round)
+			}
+			state, ok := mgr.markTaskRunning(task.key)
+			if !ok {
+				t.Fatalf("round %d: queued token has no task state", round)
+			}
+			mgr.finishTask(task.key, state)
+		}
+		mgr.taskQueue.mu.Lock()
+		pending := mgr.taskQueue.high.len() + mgr.taskQueue.normal.len()
+		mgr.taskQueue.mu.Unlock()
+		if pending != 0 {
+			t.Fatalf("round %d: failed to drain %d tokens", round, pending)
+		}
+		if _, ok := mgr.taskStates.Load(key); ok {
+			t.Fatalf("round %d: task state leaked after all tokens drained", round)
+		}
+	}
+}
+
 func TestProbeManager_StopWaitsImmediateProbe(t *testing.T) {
 	pool := topology.NewGlobalNodePool(topology.PoolConfig{
 		MaxLatencyTableEntries: 16,

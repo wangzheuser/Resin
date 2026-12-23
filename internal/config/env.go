@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"regexp"
 	"strconv"
@@ -23,7 +24,8 @@ type EnvConfig struct {
 	LogDir   string
 
 	// Network
-	ListenAddress string
+	ListenAddress      string
+	DebugListenAddress string
 
 	// Ports
 	ResinPort       int
@@ -32,6 +34,9 @@ type EnvConfig struct {
 	// Core
 	MaxLatencyTableEntries                          int
 	ProbeConcurrency                                int
+	OutboundCacheMaxEntries                         int
+	OutboundBuildConcurrency                        int
+	OutboundCacheIdleTimeout                        time.Duration
 	GeoIPUpdateSchedule                             string
 	IPQSAPIKey                                      string
 	EgressIntelDailyLimit                           int
@@ -101,6 +106,7 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	cfg.StateDir = envStr("RESIN_STATE_DIR", "/var/lib/resin")
 	cfg.LogDir = envStr("RESIN_LOG_DIR", "/var/log/resin")
 	cfg.ListenAddress = strings.TrimSpace(envStr("RESIN_LISTEN_ADDRESS", "0.0.0.0"))
+	cfg.DebugListenAddress = strings.TrimSpace(envStr("RESIN_DEBUG_LISTEN_ADDRESS", ""))
 
 	// --- Ports ---
 	cfg.ResinPort = envInt("RESIN_PORT", 2260, &errs)
@@ -109,6 +115,9 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	// --- Core ---
 	cfg.MaxLatencyTableEntries = envInt("RESIN_MAX_LATENCY_TABLE_ENTRIES", 12, &errs)
 	cfg.ProbeConcurrency = envInt("RESIN_PROBE_CONCURRENCY", 16, &errs)
+	cfg.OutboundCacheMaxEntries = envInt("RESIN_OUTBOUND_CACHE_MAX_ENTRIES", 512, &errs)
+	cfg.OutboundBuildConcurrency = envInt("RESIN_OUTBOUND_BUILD_CONCURRENCY", 4, &errs)
+	cfg.OutboundCacheIdleTimeout = envDuration("RESIN_OUTBOUND_CACHE_IDLE_TIMEOUT", 5*time.Minute, &errs)
 	cfg.GeoIPUpdateSchedule = envStr("RESIN_GEOIP_UPDATE_SCHEDULE", "0 7 * * *")
 	cfg.IPQSAPIKey = strings.TrimSpace(envStr("RESIN_IPQS_API_KEY", ""))
 	cfg.EgressIntelDailyLimit = envInt("RESIN_EGRESS_INTEL_DAILY_LIMIT", 50, &errs)
@@ -143,9 +152,9 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	}
 	cfg.ResourceFetchTimeout = envDuration("RESIN_RESOURCE_FETCH_TIMEOUT", 30*time.Second, &errs)
 	cfg.NodeDNSUpstreams = envStringSlice("RESIN_NODE_DNS_UPSTREAMS", DefaultNodeDNSUpstreams(), &errs)
-	cfg.ProxyTransportMaxIdleConns = envInt("RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS", 1024, &errs)
-	cfg.ProxyTransportMaxIdleConnsPerHost = envInt("RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS_PER_HOST", 64, &errs)
-	cfg.ProxyTransportIdleConnTimeout = envDuration("RESIN_PROXY_TRANSPORT_IDLE_CONN_TIMEOUT", 90*time.Second, &errs)
+	cfg.ProxyTransportMaxIdleConns = envInt("RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS", 256, &errs)
+	cfg.ProxyTransportMaxIdleConnsPerHost = envInt("RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS_PER_HOST", 16, &errs)
+	cfg.ProxyTransportIdleConnTimeout = envDuration("RESIN_PROXY_TRANSPORT_IDLE_CONN_TIMEOUT", 60*time.Second, &errs)
 	cfg.ProxyTransportMaxTransports = envInt("RESIN_PROXY_TRANSPORT_MAX_NODES", 256, &errs)
 	cfg.ProxyBypassRules = envDelimitedStringSlice("RESIN_PROXY_BYPASS", []string{})
 	cfg.ProxyConnectIdleTimeout = envDuration("RESIN_PROXY_CONNECT_IDLE_TIMEOUT", 2*time.Minute, &errs)
@@ -243,6 +252,20 @@ func LoadEnvConfig() (*EnvConfig, error) {
 		errs = append(errs, "RESIN_LISTEN_ADDRESS must not be empty")
 	}
 
+	if cfg.DebugListenAddress != "" {
+		addr, err := netip.ParseAddrPort(cfg.DebugListenAddress)
+		if err != nil || !addr.Addr().IsLoopback() || addr.Port() == 0 {
+			errs = append(errs, "RESIN_DEBUG_LISTEN_ADDRESS must be a loopback IP and nonzero port")
+		}
+	}
+	validatePositive("RESIN_OUTBOUND_CACHE_MAX_ENTRIES", cfg.OutboundCacheMaxEntries, &errs)
+	validatePositive("RESIN_OUTBOUND_BUILD_CONCURRENCY", cfg.OutboundBuildConcurrency, &errs)
+	if cfg.OutboundCacheMaxEntries > 100000 || cfg.OutboundBuildConcurrency > 128 {
+		errs = append(errs, "outbound cache entries must be <= 100000 and build concurrency <= 128")
+	}
+	if cfg.OutboundCacheIdleTimeout <= 0 {
+		errs = append(errs, "RESIN_OUTBOUND_CACHE_IDLE_TIMEOUT must be positive")
+	}
 	validatePort("RESIN_PORT", cfg.ResinPort, &errs)
 	validatePositive("RESIN_API_MAX_BODY_BYTES", cfg.APIMaxBodyBytes, &errs)
 

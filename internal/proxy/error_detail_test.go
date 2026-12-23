@@ -128,3 +128,12 @@ func TestIsClientReadResetError(t *testing.T) {
 		}
 	}
 }
+
+func TestUpgradeStatusOKIsNotAnHTTPResponse(t *testing.T) {
+	if code, ok := extractHTTPStatusCode(ws.StatusError(200)); !ok || code != 200 {
+		t.Fatal("missed HTTP 200 upgrade refusal")
+	}
+	if _, ok := extractHTTPStatusCode(nil); ok {
+		t.Fatal("ordinary response recorded as handshake error")
+	}
+}

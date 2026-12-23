@@ -11,6 +11,7 @@ import (
 )
 
 type routeOptions struct {
+	skip     func(node.Hash, netip.Addr) bool
 	excluded map[netip.Addr]struct{}
 	ttl      time.Duration
 	use      *RouteUse
@@ -67,6 +68,7 @@ func (r *Router) ForgetPlatform(id string) {
 }
 
 type ipPick struct {
+	skip     func(node.Hash, netip.Addr) bool
 	router   *Router
 	plat     *platform.Platform
 	index    *platform.EgressIndex
@@ -75,7 +77,7 @@ type ipPick struct {
 }
 
 func (p ipPick) eligible(h node.Hash, ip netip.Addr) *node.NodeEntry {
-	if h != node.Zero {
+	if h != node.Zero && (p.skip == nil || !p.skip(h, ip)) {
 		if e, ok := p.router.pool.GetEntry(h); ok && e.IsHealthy() && e.GetEgressIP() == ip && p.plat.View().Contains(h) && p.plat.AllowsEgress(e, ip) {
 			return e
 		}
@@ -163,7 +165,7 @@ func (p ipPick) fallback(s *IPLoadStats, last netip.Addr) (netip.Addr, *node.Nod
 }
 
 func (r *Router) allocateIP(plat *platform.Platform, s *IPLoadStats, target string, opts routeOptions, sticky bool) (RouteResult, error) {
-	p := ipPick{router: r, plat: plat, target: target, excluded: opts.excluded}
+	p := ipPick{router: r, plat: plat, target: target, skip: opts.skip, excluded: opts.excluded}
 	policy := plat.AllocationPolicy
 	// Only serialize selectors after repeated contention. Normal candidates
 	// are checked concurrently, without blocking releases or membership updates.

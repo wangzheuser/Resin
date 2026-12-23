@@ -149,3 +149,21 @@ docker compose up -d --no-deps --no-build --force-recreate resin
 订阅状态保持 56 条，其中 55 条 `ok`、1 条 `retry_wait`；缓存节点总数 26574。`free-cloud` 仍保留 41 个缓存节点并展示上游错误，不被误报为成功。默认订阅列表和详情的 `content` 长度均为 0。正常重启后加载 12778 个节点动态状态和 10797 条延迟记录，订阅状态及缓存节点数量不变；重启后额外 5/5 动态 UUID 请求返回 200。`/healthz=200`；`/readyz=503` 仍是健康出口比例不足的既有条件。
 
 回滚入口：恢复前先确认 `resin-local-rollback:minimal-rootfix-20260930`，再执行 `docker tag resin-local-rollback:minimal-rootfix-20260930 resin-resin` 和 `docker compose up -d --no-deps --force-recreate --no-build resin`。本轮没有执行在线回滚；源码副本回滚已由 `.codex-artifacts/minimal-rootfix-20260930/ROLLBACK.sh` 验证。完整命令、输入、字面输出和哈希位于 `.codex-artifacts/minimal-rootfix-20260930/VERIFICATION.txt`。
+
+## 2026-12-10 US 资源优化发布
+
+- 目标：SSH Manager 名称 `us`（`104.168.255.5:22`）；项目目录 `/opt/docker_projects/Resin`；Compose 项目、服务、容器均为 `resin`，业务端口 `9200`。保留 `docker-compose.yml`、`docker-compose.target-egress.yml`、现有 `.env` 及数据卷 `resin_resin_cache`、`resin_resin_state`、`resin_resin_log`。
+- Compose SHA-256：主文件 `47c03217dfb2c8d792af3f5f3a9d617aabf3820fffbc78dea4cd80e22b18d85f`；egress overlay `94d91997a00af1627ec4b56fd05e529b7572891a4ff35ecf5550fea1d6d8d3aa`。固定入口 `/opt/docker_projects/Resin/scripts/deploy-resin.sh` 为 4 行，SHA-256 `6bedebf8a3fee5514b289cb4cafd9877bc414bc6d12e2c021816f60d6343a098`；该入口固定 Compose 项目目录、env 文件和 overlay 顺序。
+- 源码提交：`c40423361f5eb9a30eda2e472a0f9d72ed6db5be`（`perf/resin-resource-optimization`，已推送至 `origin/dev`）。运行镜像：`sha256:4da7f164c5701c17ad19e51fe3c4fc9d86173d774f037df1f09440c9ee10aba4`。构建归档 SHA-256：`91E6E88FCCCD7B2A2BDBCE6983D8A9F001E32E1DA9F6DB24D67D4B62C4C14573`。
+- 资源设置：`GOGC=80`、`GOMEMLIMIT=600MiB`、outbound cache/build/idle `512/4/5m`、HTTP transport idle pools `256/16`、idle timeout `60s`；容器 memory/swap limit `768/1024 MiB`。
+- 配置检查与状态查询：`/opt/docker_projects/Resin/scripts/deploy-resin.sh config -q`、`/opt/docker_projects/Resin/scripts/deploy-resin.sh ps`。回滚点：旧镜像 `sha256:5ca8f438c9f75489c4d91a0a383a60939f1bc4d008785ddbcb94171648c7667d`，标签 `resin-local-rollback:resin-resource-optimization-20261210`。只重建 Resin 并复用现有卷：
+
+~~~sh
+docker tag resin-local-rollback:resin-resource-optimization-20261210 resin:dev-6de32cff-amd64
+/opt/docker_projects/Resin/scripts/deploy-resin.sh up -d --no-deps --no-build --force-recreate resin
+~~~
+
+- 观测证据保留于 `/opt/docker_projects/Resin/backups/20261210T084729Z/resource-optimization-predeploy/`。基线 30 个样本：CPU 均值 `7.687%`、内存均值/峰值 `363.25/372.9 MiB`、PID `79`。部署后 15 分钟 91/91 样本被观测器接受：CPU 均值/p95/峰值 `3.328/11.34/15.72%`，内存均值/p95/峰值 `154.504/156.7/156.8 MiB`，PID 固定 `9`；healthz/readyz 全部 200，容器始终 running/healthy，0 重启、0 OOM、0 panic/fatal/SQLite locked。前后窗口未按请求负载归一化。
+- 业务验证：经代理访问 `https://example.com` 首批 6/6 成功，观测结束后的最终请求 1/1 为 HTTP 200 且正文匹配。Cloudflare trace 为 6/8；另有 1 次目标返回 403、1 次 curl TLS 错误 35。对应代理 CONNECT 记录为 HTTP 200/net_ok=true；两项目标层结果尚未完全定位，不计作端到端成功。
+- 发布时外层 wrapper 另输出 `bash: line 19: 0: command not found`；已核对发布入口 SHA-256 正确且仅 4 行，异常来源 wrapper 未留存。独立健康检查及完整 15 分钟观测通过；下次部署前核查该 wrapper 来源。
+- 回滚/观测归档目录：`/opt/docker_projects/Resin/backups/20261210T084729Z/resource-optimization-predeploy/`；其中保留发布前备份和 91 点观测记录。远端临时观测脚本已在汇总采样后移除。

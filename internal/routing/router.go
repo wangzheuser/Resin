@@ -227,10 +227,31 @@ func (r *Router) ensurePlatformState(platformID string) *PlatformRoutingState {
 }
 
 func (r *Router) allocate(plat *platform.Platform, state *PlatformRoutingState, target string, opts routeOptions, sticky bool) (RouteResult, error) {
+	if !r.targetEgress.hasDeferred.Load() {
+		return r.pick(plat, state, target, opts, sticky)
+	}
+	var skipped bool
+	opts.skip = func(h node.Hash, ip netip.Addr) bool {
+		if r.targetEgress.deferredNode(plat.ID, h, ip, target) {
+			skipped = true
+			return true
+		}
+		return false
+	}
+	result, err := r.pick(plat, state, target, opts, sticky)
+	if skipped && errors.Is(err, ErrNoAvailableNodes) {
+		// Soft preference only. Retry once with every hard exclusion intact.
+		opts.skip = nil
+		return r.pick(plat, state, target, opts, sticky)
+	}
+	return result, err
+}
+
+func (r *Router) pick(plat *platform.Platform, state *PlatformRoutingState, target string, opts routeOptions, sticky bool) (RouteResult, error) {
 	if plat.AllocationPolicy.ByIP() {
 		return r.allocateIP(plat, state.IPLoadStats, target, opts, sticky)
 	}
-	h, entry, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, target, opts.excluded)
+	h, entry, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, target, opts)
 	if err != nil {
 		return RouteResult{}, err
 	}
@@ -525,13 +546,13 @@ func (r *Router) selectLiveRandomRoute(
 	plat *platform.Platform,
 	stats *IPLoadStats,
 	targetDomain string,
-	excludedEgressIPs map[netip.Addr]struct{},
+	opts routeOptions,
 ) (node.Hash, *node.NodeEntry, error) {
 	var lastMissing node.Hash
 	eligible := func(entry *node.NodeEntry) bool {
 		ip := entry.GetEgressIP()
-		_, excluded := excludedEgressIPs[ip]
-		return !excluded && plat.AllowsEgress(entry, ip) && !r.targetEgress.isOpenDomain(plat.ID, ip, targetDomain)
+		_, excluded := opts.excluded[ip]
+		return !excluded && (opts.skip == nil || !opts.skip(entry.Hash, ip)) && plat.AllowsEgress(entry, ip) && !r.targetEgress.isOpenDomain(plat.ID, ip, targetDomain)
 	}
 	for i := 0; i < livePickAttempts; i++ {
 		h, err := randomRouteFiltered(

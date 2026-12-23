@@ -49,6 +49,7 @@ type resinApp struct {
 	inboundLn           net.Listener
 	transportPool       *proxy.OutboundTransportPool
 	proxySessionManager *proxy.ProxySessionManager
+	debugSrv            *http.Server
 }
 
 func run() error {
@@ -592,6 +593,23 @@ func (a *resinApp) startServers() <-chan error {
 		}
 	}
 
+	if a.envCfg.DebugListenAddress != "" {
+		listener, err := net.Listen("tcp", a.envCfg.DebugListenAddress)
+		if err != nil {
+			serverErrCh <- fmt.Errorf("debug server listen: %w", err)
+			return serverErrCh
+		}
+		a.debugSrv = &http.Server{
+			Handler:           newDebugMux(),
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       30 * time.Second,
+		}
+		go func() {
+			log.Printf("Resin debug server starting on %s (loopback-only)", a.envCfg.DebugListenAddress)
+			reportServerErr("debug server", a.debugSrv.Serve(listener))
+		}()
+	}
+
 	go func() {
 		log.Printf(
 			"Resin server starting on %s (%s)",
@@ -628,6 +646,11 @@ func formatListenURL(listenAddress string, port int) string {
 }
 
 func (a *resinApp) shutdown(ctx context.Context) {
+	if a.debugSrv != nil {
+		if err := a.debugSrv.Shutdown(ctx); err != nil {
+			log.Printf("Debug server shutdown error: %v", err)
+		}
+	}
 	if err := a.inboundSrv.Shutdown(ctx); err != nil {
 		log.Printf("Server shutdown error: %v", err)
 	}
@@ -661,6 +684,12 @@ func (a *resinApp) shutdown(ctx context.Context) {
 		a.transportPool.CloseAll()
 		log.Println("Outbound transport pool closed")
 	}
+	if a.topoRuntime.cachedOutboundBuilder != nil {
+		if err := a.topoRuntime.cachedOutboundBuilder.Close(); err != nil {
+			log.Printf("Outbound cache shutdown error: %v", err)
+		}
+		log.Println("Outbound cache stopped")
+	}
 
 	a.geoSvc.Stop()
 	log.Println("GeoIP service stopped")
@@ -681,7 +710,7 @@ func (a *resinApp) shutdown(ctx context.Context) {
 	log.Println("Metrics DB closed")
 
 	// 3. Stop infrastructure.
-	if a.topoRuntime.singboxBuilder != nil {
+	if a.topoRuntime.cachedOutboundBuilder == nil && a.topoRuntime.singboxBuilder != nil {
 		if err := a.topoRuntime.singboxBuilder.Close(); err != nil {
 			log.Printf("SingboxBuilder close error: %v", err)
 		}

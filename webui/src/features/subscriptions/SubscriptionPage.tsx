@@ -265,7 +265,7 @@ export function SubscriptionPage() {
         offset: page * pageSize,
         keyword: search,
       }),
-    refetchInterval: 5_000,
+    refetchInterval: 15_000,
     placeholderData: (prev) => prev,
   });
 
