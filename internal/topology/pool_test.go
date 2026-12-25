@@ -972,6 +972,7 @@ func TestAllocationDirtyDuringPlatformPublication(t *testing.T) {
 	e.LatencyTable.LoadEntry("example.com", node.DomainLatencyStats{Ewma: time.Millisecond, LastUpdated: time.Now()})
 	out := testutil.NewNoopOutbound()
 	e.Outbound.Store(&out)
+	e.RecordEgressVerification(ip, time.Now(), true)
 	pool.RecordResult(h, true)
 	pool.NotifyNodeDirty(h)
 	pool.RegisterPlatform(plat)

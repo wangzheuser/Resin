@@ -24,6 +24,9 @@ type Fetcher func(hash node.Hash, url string) (body []byte, latency time.Duratio
 // ContextFetcher is the cancellation-aware probe fetcher used by runtime code.
 type ContextFetcher func(ctx context.Context, hash node.Hash, url string) (body []byte, latency time.Duration, err error)
 
+// EntryContextFetcher keeps runtime requests on the captured node instance.
+type EntryContextFetcher func(ctx context.Context, entry *node.NodeEntry, url string) (body []byte, latency time.Duration, err error)
+
 // ProbeConfig configures the ProbeManager.
 // Field names align 1:1 with RuntimeConfig to prevent mis-wiring.
 type ProbeConfig struct {
@@ -34,8 +37,9 @@ type ProbeConfig struct {
 	QueueCapacity int
 
 	// Fetcher executes HTTP via node hash. Injectable for testing.
-	Fetcher        Fetcher
-	ContextFetcher ContextFetcher
+	Fetcher             Fetcher
+	ContextFetcher      ContextFetcher
+	EntryContextFetcher EntryContextFetcher
 
 	// Interval thresholds — closures for hot-reload from RuntimeConfig.
 	MaxEgressTestInterval           func() time.Duration
@@ -58,18 +62,19 @@ type ProbeConfig struct {
 // ProbeManager schedules and executes active probes against nodes in the pool.
 // It holds a direct reference to *topology.GlobalNodePool (no interface).
 type ProbeManager struct {
-	pool           *topology.GlobalNodePool
-	stopCh         chan struct{}
-	stopOnce       sync.Once
-	wg             sync.WaitGroup
-	fetcher        Fetcher
-	contextFetcher ContextFetcher
-	probeCtx       context.Context
-	cancelProbe    context.CancelFunc
-	workerCount    int
-	taskQueue      *probeTaskQueue
-	taskStateMu    sync.Mutex // Serializes task flag changes with task-state deletion.
-	taskStates     *xsync.Map[probeTaskKey, *probeTaskState]
+	pool                *topology.GlobalNodePool
+	stopCh              chan struct{}
+	stopOnce            sync.Once
+	wg                  sync.WaitGroup
+	fetcher             Fetcher
+	contextFetcher      ContextFetcher
+	entryContextFetcher EntryContextFetcher
+	probeCtx            context.Context
+	cancelProbe         context.CancelFunc
+	workerCount         int
+	taskQueue           *probeTaskQueue
+	taskStateMu         sync.Mutex // Serializes task flag changes with task-state deletion.
+	taskStates          *xsync.Map[probeTaskKey, *probeTaskState]
 
 	maxEgressTestInterval           func() time.Duration
 	maxLatencyTestInterval          func() time.Duration
@@ -294,6 +299,7 @@ func NewProbeManager(cfg ProbeConfig) *ProbeManager {
 		stopCh:                          make(chan struct{}),
 		fetcher:                         cfg.Fetcher,
 		contextFetcher:                  cfg.ContextFetcher,
+		entryContextFetcher:             cfg.EntryContextFetcher,
 		probeCtx:                        probeCtx,
 		cancelProbe:                     cancelProbe,
 		workerCount:                     conc,
@@ -419,12 +425,15 @@ func (m *ProbeManager) Stop() {
 	m.flushFailureSummary()
 }
 
-func (m *ProbeManager) fetch(ctx context.Context, hash node.Hash, url string) ([]byte, time.Duration, error) {
+func (m *ProbeManager) fetch(ctx context.Context, entry *node.NodeEntry, url string) ([]byte, time.Duration, error) {
+	if m.entryContextFetcher != nil {
+		return m.entryContextFetcher(ctx, entry, url)
+	}
 	if m.contextFetcher != nil {
-		return m.contextFetcher(ctx, hash, url)
+		return m.contextFetcher(ctx, entry.Hash, url)
 	}
 	if m.fetcher != nil {
-		return m.fetcher(hash, url)
+		return m.fetcher(entry.Hash, url)
 	}
 	return nil, 0, fmt.Errorf("no probe fetcher configured")
 }
@@ -455,7 +464,7 @@ func (m *ProbeManager) ProbeEgressSync(hash node.Hash) (*EgressProbeResult, erro
 }
 
 func (m *ProbeManager) probeEgressSync(ctx context.Context, hash node.Hash) (*EgressProbeResult, error) {
-	if m.fetcher == nil && m.contextFetcher == nil {
+	if m.fetcher == nil && m.contextFetcher == nil && m.entryContextFetcher == nil {
 		return nil, fmt.Errorf("no probe fetcher configured")
 	}
 	select {
@@ -481,7 +490,7 @@ func (m *ProbeManager) probeEgressSync(ctx context.Context, hash node.Hash) (*Eg
 		m.onProbeEvent("egress")
 	}
 
-	ip, stage, err := m.performEgressProbeContext(ctx, hash)
+	ip, stage, err := m.performEgressProbeForEntry(ctx, entry)
 	if err != nil {
 		if stage == egressProbeParseError {
 			return nil, fmt.Errorf("parse egress IP: %w", err)
@@ -510,7 +519,7 @@ type LatencyProbeResult struct {
 
 // ProbeLatencySync performs a blocking latency probe and returns the results.
 func (m *ProbeManager) ProbeLatencySync(hash node.Hash) (*LatencyProbeResult, error) {
-	if m.fetcher == nil && m.contextFetcher == nil {
+	if m.fetcher == nil && m.contextFetcher == nil && m.entryContextFetcher == nil {
 		return nil, fmt.Errorf("no probe fetcher configured")
 	}
 	select {
@@ -539,7 +548,7 @@ func (m *ProbeManager) ProbeLatencySync(hash node.Hash) (*LatencyProbeResult, er
 		m.onProbeEvent("latency")
 	}
 
-	if err := m.performLatencyProbe(hash, testURL); err != nil {
+	if err := m.performLatencyProbe(entry, testURL); err != nil {
 		return nil, fmt.Errorf("latency probe failed: %w", err)
 	}
 
@@ -1060,7 +1069,7 @@ func (m *ProbeManager) isLatencyProbeDue(
 // probeEgress performs a single egress probe against a node via Cloudflare trace.
 // Writes back: RecordResult, RecordLatency (cloudflare.com), UpdateNodeEgressIP.
 func (m *ProbeManager) probeEgress(hash node.Hash, entry *node.NodeEntry) {
-	if m.fetcher == nil && m.contextFetcher == nil {
+	if m.fetcher == nil && m.contextFetcher == nil && m.entryContextFetcher == nil {
 		return
 	}
 
@@ -1073,7 +1082,7 @@ func (m *ProbeManager) probeEgress(hash node.Hash, entry *node.NodeEntry) {
 		m.onProbeEvent("egress")
 	}
 
-	_, stage, err := m.performEgressProbe(hash)
+	_, stage, err := m.performEgressProbeForEntry(m.probeContext(), entry)
 	if err != nil {
 		if stage == egressProbeParseError {
 			m.failureReporter.Record(probeFailureEgressParse, hash, err)
@@ -1087,7 +1096,7 @@ func (m *ProbeManager) probeEgress(hash node.Hash, entry *node.NodeEntry) {
 // probeLatency performs a latency probe against a node using the configured test URL.
 // Writes back: RecordResult, RecordLatency.
 func (m *ProbeManager) probeLatency(hash node.Hash, entry *node.NodeEntry, testURL string) {
-	if m.fetcher == nil && m.contextFetcher == nil {
+	if m.fetcher == nil && m.contextFetcher == nil && m.entryContextFetcher == nil {
 		return
 	}
 
@@ -1100,45 +1109,76 @@ func (m *ProbeManager) probeLatency(hash node.Hash, entry *node.NodeEntry, testU
 		m.onProbeEvent("latency")
 	}
 
-	if err := m.performLatencyProbe(hash, testURL); err != nil {
+	if err := m.performLatencyProbe(entry, testURL); err != nil {
 		m.failureReporter.Record(probeFailureLatency, hash, err)
 		return
 	}
 }
 
-func (m *ProbeManager) performEgressProbe(hash node.Hash) (netip.Addr, egressProbeErrorStage, error) {
-	return m.performEgressProbeContext(m.probeContext(), hash)
+func ObserveEgress(ctx context.Context, entry *node.NodeEntry, timeout time.Duration) (netip.Addr, error) {
+	return observeEgress(ctx, entry, timeout, egressTraceURL)
 }
 
-func ObserveEgress(ctx context.Context, entry *node.NodeEntry, timeout time.Duration) (netip.Addr, error) {
+func observeEgress(ctx context.Context, entry *node.NodeEntry, timeout time.Duration, url string) (netip.Addr, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	out := entry.Outbound.Load()
 	if out == nil {
 		return netip.Addr{}, fmt.Errorf("node outbound not ready")
 	}
-	body, _, err := netutil.HTTPGetViaOutbound(ctx, *out, egressTraceURL, netutil.OutboundHTTPOptions{
-		RequireStatusOK: true, MaxResponseBytes: 8192,
-	})
-	if err != nil {
-		return netip.Addr{}, err
+	var identity netip.Addr
+	for _, forceHTTP1 := range []bool{true, false} {
+		body, _, err := netutil.HTTPGetViaOutbound(ctx, *out, url, netutil.OutboundHTTPOptions{
+			RequireStatusOK: true, MaxResponseBytes: 8192, ForceHTTP1: forceHTTP1,
+		})
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		ip, _, err := ParseCloudflareTrace(body)
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		if identity.IsValid() && identity != ip {
+			return netip.Addr{}, fmt.Errorf("egress identity differs between fresh HTTP protocols")
+		}
+		identity = ip
 	}
-	ip, _, err := ParseCloudflareTrace(body)
-	return ip, err
+	if entry.Outbound.Load() != out {
+		return netip.Addr{}, fmt.Errorf("node changed during identity observation")
+	}
+	return identity, nil
 }
 
 func (m *ProbeManager) performEgressProbeContext(ctx context.Context, hash node.Hash) (netip.Addr, egressProbeErrorStage, error) {
+	entry, ok := m.pool.GetEntry(hash)
+	if !ok {
+		return netip.Addr{}, egressProbeFetchError, fmt.Errorf("node not found")
+	}
+	return m.performEgressProbeForEntry(ctx, entry)
+}
+
+func (m *ProbeManager) performEgressProbeForEntry(ctx context.Context, entry *node.NodeEntry) (netip.Addr, egressProbeErrorStage, error) {
 	if err := ctx.Err(); err != nil {
 		return netip.Addr{}, egressProbeFetchError, err
 	}
-	body, latency, err := m.fetch(ctx, hash, egressTraceURL)
+	// shortcut: outbound checks are optimistic; add a shared swap/write lock if in-place rebuilds become concurrent.
+	outbound := entry.Outbound.Load()
+	current, ok := m.pool.GetEntry(entry.Hash)
+	if !ok || current != entry || outbound == nil {
+		return netip.Addr{}, egressProbeFetchError, fmt.Errorf("node changed before probe")
+	}
+	body, latency, err := m.fetch(ctx, entry, egressTraceURL)
 	// User cancellation/shutdown is not evidence of a broken node.
 	if ctx.Err() != nil {
 		return netip.Addr{}, egressProbeFetchError, ctx.Err()
 	}
+	current, ok = m.pool.GetEntry(entry.Hash)
+	if !ok || current != entry || entry.Outbound.Load() != outbound {
+		return netip.Addr{}, egressProbeFetchError, fmt.Errorf("node changed during probe")
+	}
 	if err != nil {
-		m.pool.RecordResult(hash, false)
-		m.pool.UpdateNodeEgressIP(hash, nil, nil)
+		m.pool.RecordResultForEntry(entry, outbound, false)
+		m.pool.UpdateNodeEgressIPForEntry(entry, outbound, nil, nil)
 		return netip.Addr{}, egressProbeFetchError, err
 	}
 
@@ -1147,32 +1187,54 @@ func (m *ProbeManager) performEgressProbeContext(ctx context.Context, hash node.
 		// An error page is not a successful egress check. Preserve the last
 		// valid IP and do not change node health. The trace endpoint can reject
 		// otherwise usable exits, so an invalid trace is a target-level failure.
-		m.pool.UpdateNodeEgressIP(hash, nil, nil)
+		m.pool.UpdateNodeEgressIPForEntry(entry, outbound, nil, nil)
 		return netip.Addr{}, egressProbeParseError, err
 	}
-	if entry, ok := m.pool.GetEntry(hash); ok {
-		now := time.Now()
-		if entry.GetEgressIP().IsValid() && entry.EgressFreshness(now, m.egressInterval()) != "fresh" {
-			entry.LastEgressRecheckSuccess.Store(now.UnixNano())
-		}
+	now := time.Now()
+	if entry.GetEgressIP().IsValid() && entry.EgressFreshness(now, m.egressInterval()) != "fresh" {
+		entry.LastEgressRecheckSuccess.Store(now.UnixNano())
 	}
-	m.pool.UpdateNodeEgressIP(hash, &ip, loc)
-	m.pool.RecordResult(hash, true)
+	m.pool.UpdateNodeEgressIPForEntry(entry, outbound, &ip, loc)
+	m.pool.RecordResultForEntry(entry, outbound, true)
 	if latency > 0 {
-		m.pool.RecordLatency(hash, egressTraceDomain, &latency)
+		m.pool.RecordLatencyForEntry(entry, outbound, egressTraceDomain, &latency)
+	}
+	current, ok = m.pool.GetEntry(entry.Hash)
+	if !ok || current != entry || entry.Outbound.Load() != outbound {
+		return netip.Addr{}, egressProbeFetchError, fmt.Errorf("node changed during probe")
 	}
 	return ip, egressProbeNoError, nil
 }
 
-func (m *ProbeManager) performLatencyProbe(hash node.Hash, testURL string) error {
+func (m *ProbeManager) performLatencyProbe(entry *node.NodeEntry, testURL string) error {
+	ctx := m.probeContext()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	outbound := entry.Outbound.Load()
+	current, ok := m.pool.GetEntry(entry.Hash)
+	if !ok || current != entry || outbound == nil {
+		return fmt.Errorf("node changed before probe")
+	}
 	domain := netutil.ExtractDomain(testURL)
-	_, latency, err := m.fetch(m.probeContext(), hash, testURL)
+	_, latency, err := m.fetch(ctx, entry, testURL)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	current, ok = m.pool.GetEntry(entry.Hash)
+	if !ok || current != entry || entry.Outbound.Load() != outbound {
+		return fmt.Errorf("node changed during probe")
+	}
 	if err != nil {
-		m.pool.RecordLatency(hash, domain, nil)
+		m.pool.RecordLatencyForEntry(entry, outbound, domain, nil)
 		return err
 	}
 
-	m.pool.RecordLatency(hash, domain, &latency)
+	m.pool.RecordLatencyForEntry(entry, outbound, domain, &latency)
+	current, ok = m.pool.GetEntry(entry.Hash)
+	if !ok || current != entry || entry.Outbound.Load() != outbound {
+		return fmt.Errorf("node changed during probe")
+	}
 	return nil
 }
 

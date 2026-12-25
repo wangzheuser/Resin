@@ -8,6 +8,7 @@ import (
 
 	"github.com/Resinat/Resin/internal/config"
 	"github.com/Resinat/Resin/internal/geoip"
+	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/probe"
@@ -24,6 +25,78 @@ func newNodeListTestPool(subMgr *topology.SubscriptionManager) *topology.GlobalN
 		MaxConsecutiveFailures: func() int { return 3 },
 		LatencyDecayWindow:     func() time.Duration { return 10 * time.Minute },
 	})
+}
+
+func TestNodeSummaryVerificationTracksOutboundOwner(t *testing.T) {
+	subs := topology.NewSubscriptionManager()
+	pool := newNodeListTestPool(subs)
+	sub := subscription.NewSubscription("sub", "test", "", true, false)
+	subs.Register(sub)
+	hash := addRoutableNodeForSubscription(t, pool, sub, []byte(`{"type":"summary-owner"}`), "1.1.1.1")
+	entry, _ := pool.GetEntry(hash)
+	cp := &ControlPlaneService{Pool: pool, SubMgr: subs}
+	entry.RecordEgressVerification(entry.GetEgressIP(), time.Now(), true)
+	if cp.nodeEntryToSummary(hash, entry).EgressVerification != "stable" {
+		t.Fatal("verified current owner summary was not stable")
+	}
+	replacement := testutil.NewNoopOutbound()
+	entry.Outbound.Store(&replacement)
+	if cp.nodeEntryToSummary(hash, entry).EgressVerification != "pending" {
+		t.Fatal("same-IP replacement owner summary retained old stable credential")
+	}
+	entry.RecordEgressVerification(entry.GetEgressIP(), time.Now(), true)
+	if cp.nodeEntryToSummary(hash, entry).EgressVerification != "stable" {
+		t.Fatal("new owner summary did not become stable after its own check")
+	}
+}
+
+func TestPlatformResponseByIPCountsRecheckCachedQualification(t *testing.T) {
+	for _, policy := range []platform.AllocationPolicy{
+		platform.AllocationPolicyBalanced, platform.AllocationPolicyPreferUnusedIP,
+		platform.AllocationPolicyRoundRobinIP, platform.AllocationPolicyRandomIP, platform.AllocationPolicyLeastConnections,
+	} {
+		t.Run(string(policy), func(t *testing.T) {
+			subs := topology.NewSubscriptionManager()
+			pool := newNodeListTestPool(subs)
+			sub := subscription.NewSubscription("sub", "test", "", true, false)
+			subs.Register(sub)
+			hash := addRoutableNodeForSubscription(t, pool, sub, []byte(`{"type":"response-stats"}`), "1.1.1.1")
+			entry, _ := pool.GetEntry(hash)
+			entry.RecordEgressVerification(entry.GetEgressIP(), time.Now(), true)
+			plat := platform.NewPlatform("test", "test", nil, nil)
+			plat.AllocationPolicy = policy
+			pool.BuildAndRegisterPlatform(plat)
+			lookups := 0
+			pool.SetEgressIntelLookup(func(netip.Addr) (model.EgressIntel, bool) {
+				lookups++
+				return model.EgressIntel{}, false
+			})
+			cp := &ControlPlaneService{Pool: pool, SubMgr: subs}
+			check := func(want int) {
+				t.Helper()
+				resp := cp.withRoutableNodeCount(PlatformResponse{ID: plat.ID})
+				if resp.RoutableNodeCount != want || (policy.ByIP() && resp.RoutableEgressCount != want) {
+					t.Errorf("cached qualification counted: nodes=%d exits=%d want=%d", resp.RoutableNodeCount, resp.RoutableEgressCount, want)
+				}
+				if lookups != 0 || resp.PendingEgressCount != 0 || len(resp.EgressExclusionCounts) != 0 {
+					t.Fatal("unclassified policy entered reputation exclusion statistics")
+				}
+			}
+			check(1)
+			wantUnqualified := 1
+			if policy.ByIP() {
+				wantUnqualified = 0
+			}
+			entry.RecordEgressVerification(entry.GetEgressIP(), time.Now().Add(-platform.EgressVerificationTTL), true)
+			check(wantUnqualified)
+			entry.RecordEgressVerification(entry.GetEgressIP(), time.Now(), true)
+			replacement := testutil.NewNoopOutbound()
+			entry.Outbound.Store(&replacement)
+			check(wantUnqualified)
+			entry.RecordEgressVerification(entry.GetEgressIP(), time.Now(), true)
+			check(1)
+		})
+	}
 }
 
 func addRoutableNodeForSubscription(

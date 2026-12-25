@@ -18,6 +18,7 @@ import (
 	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/subscription"
 	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/sagernet/sing-box/adapter"
 )
 
 // GlobalNodePool is the system's single source of truth for nodes.
@@ -577,44 +578,28 @@ func (p *GlobalNodePool) RecordResult(hash node.Hash, success bool) {
 	if !ok {
 		return
 	}
+	p.recordResult(entry, success)
+}
 
-	dynamicChanged := false
-	circuitStateChanged := false
-
-	if success {
-		if entry.FailureCount.Swap(0) != 0 {
-			dynamicChanged = true
-		}
-		if entry.CircuitOpenSince.Swap(0) != 0 {
-			dynamicChanged = true
-			circuitStateChanged = true
-		}
-	} else {
-		maxConsecutiveFailures := p.currentMaxConsecutiveFailures()
-		if maxConsecutiveFailures <= 0 {
-			maxConsecutiveFailures = 1
-		}
-		newCount := int32(0)
-		for {
-			current := entry.FailureCount.Load()
-			if current >= int32(maxConsecutiveFailures) {
-				newCount = current
-				break
-			}
-			if entry.FailureCount.CompareAndSwap(current, current+1) {
-				newCount = current + 1
-				break
-			}
-		}
-		dynamicChanged = true
-		if maxConsecutiveFailures > 0 && int(newCount) >= maxConsecutiveFailures {
-			// Open circuit if not already open.
-			if entry.CircuitOpenSince.CompareAndSwap(0, time.Now().UnixNano()) {
-				circuitStateChanged = true
-			}
-		}
+// RecordResultForEntry ignores feedback from a removed/replaced node instance.
+func (p *GlobalNodePool) RecordResultForEntry(entry *node.NodeEntry, expectedOutbound *adapter.Outbound, success bool) {
+	if entry == nil || expectedOutbound == nil || entry.Outbound.Load() != expectedOutbound {
+		return
 	}
+	current, ok := p.nodes.Load(entry.Hash)
+	if !ok || current != entry {
+		return
+	}
+	p.recordResult(entry, success)
+}
 
+func (p *GlobalNodePool) recordResult(entry *node.NodeEntry, success bool) {
+	hash := entry.Hash
+	threshold := 1
+	if !success {
+		threshold = p.maxConsecutiveFailures()
+	}
+	dynamicChanged, circuitStateChanged := entry.RecordHealth(success, threshold)
 	if circuitStateChanged {
 		p.notifyAllPlatformsDirty(hash)
 	}
@@ -647,10 +632,6 @@ func (p *GlobalNodePool) passiveCircuitBreakerDisabled(platformID string) bool {
 	return plat.PassiveCircuitBreakerDisabled
 }
 
-func (p *GlobalNodePool) currentMaxConsecutiveFailures() int {
-	return p.maxConsecutiveFailures()
-}
-
 // RecordLatency records a latency probe attempt for the given node and raw target.
 // rawTarget is normalized through ExtractDomain (eTLD+1). latency may be nil,
 // which means "attempt only" without latency sample writeback.
@@ -659,7 +640,23 @@ func (p *GlobalNodePool) RecordLatency(hash node.Hash, rawTarget string, latency
 	if !ok {
 		return
 	}
+	p.recordLatency(entry, rawTarget, latency)
+}
 
+// RecordLatencyForEntry never applies an old instance's sample to its replacement.
+func (p *GlobalNodePool) RecordLatencyForEntry(entry *node.NodeEntry, expectedOutbound *adapter.Outbound, rawTarget string, latency *time.Duration) {
+	if entry == nil || expectedOutbound == nil || entry.Outbound.Load() != expectedOutbound {
+		return
+	}
+	current, ok := p.nodes.Load(entry.Hash)
+	if !ok || current != entry {
+		return
+	}
+	p.recordLatency(entry, rawTarget, latency)
+}
+
+func (p *GlobalNodePool) recordLatency(entry *node.NodeEntry, rawTarget string, latency *time.Duration) {
+	hash := entry.Hash
 	domain := netutil.ExtractDomain(rawTarget)
 	isAuthority := p.isAuthorityDomain(domain)
 	nowNs := time.Now().UnixNano()
@@ -710,7 +707,23 @@ func (p *GlobalNodePool) UpdateNodeEgressIP(hash node.Hash, ip *netip.Addr, loc 
 	if !ok {
 		return
 	}
+	p.updateNodeEgressIP(entry, ip, loc)
+}
 
+// UpdateNodeEgressIPForEntry preserves the instance that produced the sample.
+func (p *GlobalNodePool) UpdateNodeEgressIPForEntry(entry *node.NodeEntry, expectedOutbound *adapter.Outbound, ip *netip.Addr, loc *string) {
+	if entry == nil || expectedOutbound == nil || entry.Outbound.Load() != expectedOutbound {
+		return
+	}
+	current, ok := p.nodes.Load(entry.Hash)
+	if !ok || current != entry {
+		return
+	}
+	p.updateNodeEgressIP(entry, ip, loc)
+}
+
+func (p *GlobalNodePool) updateNodeEgressIP(entry *node.NodeEntry, ip *netip.Addr, loc *string) {
+	hash := entry.Hash
 	nowNs := time.Now().UnixNano()
 	lastAttempt := entry.LastEgressUpdateAttempt.Swap(nowNs)
 	recovered := ip != nil && lastAttempt > entry.LastEgressUpdate.Load()

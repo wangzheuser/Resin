@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/Resinat/Resin/internal/outbound"
 	"github.com/Resinat/Resin/internal/routing"
 )
 
@@ -96,6 +97,26 @@ func writeProxyError(w http.ResponseWriter, pe *ProxyError) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(pe.HTTPCode)
 	w.Write([]byte(pe.Message))
+}
+
+var errUpstreamCanceled = errors.New("upstream operation canceled while request active")
+
+// A canceled child operation is not proof that the client disconnected.
+func requestFailure(ctx context.Context, err error) error {
+	if ctx.Err() == context.Canceled {
+		return context.Canceled
+	}
+	if errors.Is(err, context.Canceled) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errUpstreamCanceled
+	}
+	return err
+}
+
+func localTransportFailure(err error) bool {
+	return errors.Is(err, outbound.ErrOutboundBuilderClosed) || errors.Is(err, errUpstreamCanceled)
 }
 
 // classifyUpstreamError maps an upstream error to the appropriate ProxyError.

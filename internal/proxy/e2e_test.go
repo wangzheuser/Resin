@@ -1204,3 +1204,66 @@ func TestForwardProxy_CONNECTHalfTrafficNotMarkedZeroTraffic(t *testing.T) {
 		t.Fatalf("ambiguous CONNECT transfer must not penalize the node: %d calls", n)
 	}
 }
+
+type retireOnBuild func()
+
+func (f retireOnBuild) Build(json.RawMessage, ...string) (adapter.Outbound, error) {
+	f()
+	return &mockOutbound{}, nil
+}
+
+func TestForwardProxyNodeRetiredDuringBuild(t *testing.T) {
+	for _, method := range []string{http.MethodConnect, http.MethodGet, http.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			env := newProxyE2EEnv(t)
+			h := node.HashFromRawOptions([]byte(`{"type":"stub","server":"127.0.0.1","server_port":1}`))
+			entry, ok := env.pool.GetEntry(h)
+			if !ok {
+				t.Fatal("missing test node")
+			}
+			b := outbound.NewCachedBuilder(retireOnBuild(func() { env.pool.RemoveNodeFromSub(h, "sub-1") }), outbound.CacheConfig{})
+			defer b.Close()
+			mgr := outbound.NewOutboundManager(env.pool, b)
+			env.pool.SetOnNodeRemoved(func(_ node.Hash, e *node.NodeEntry) { mgr.RemoveNodeOutbound(e) })
+			mgr.RemoveNodeOutbound(entry)
+			mgr.EnsureNodeOutbound(h)
+			log := newMockEventEmitter()
+			health := &mockHealthRecorder{}
+			fp := NewForwardProxy(ForwardProxyConfig{FixedPlatformName: "plat", Router: env.router, Pool: env.pool, Health: health, Events: log})
+			req := httptest.NewRequest(method, "http://example.org:443/", nil)
+			rec := httptest.NewRecorder()
+			fp.ServeHTTP(rec, req)
+			ev := <-log.logCh
+			if _, ok := env.pool.GetEntry(h); ok || req.Context().Err() != nil {
+				t.Fatal("node retirement not exercised")
+			}
+			if rec.Code != http.StatusBadGateway || ev.HTTPStatus != rec.Code || ev.NetOK {
+				t.Fatalf("retired route: HTTP=%d logged=%d netOK=%t", rec.Code, ev.HTTPStatus, ev.NetOK)
+			}
+			var want uint64 = 1
+			if method == http.MethodPost {
+				want = 0
+			}
+			if got := env.router.TargetEgressStats().FailoverAttempts; got != want {
+				t.Fatalf("retries=%d want %d", got, want)
+			}
+			if health.resultCalls.Load() != 0 {
+				t.Fatal("node retired locally, not a network failure")
+			}
+		})
+	}
+}
+
+func TestConnectCanceledDialReturningClosed(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	setProxyE2EOutboundDialFunc(t, env, func(context.Context, string, M.Socksaddr) (net.Conn, error) { cancel(); return nil, net.ErrClosed })
+	got := prepareConnectTunnel(ctx, tunnelDeps{router: env.router, pool: env.pool, health: env.pool}, "plat", "acct", "example.org:443")
+	if !got.canceled || got.proxyErr != nil {
+		t.Fatalf("unexpected failure: %+v", got.proxyErr)
+	}
+	if _, err := env.router.RouteRequest("plat", "acct", "example.org:443"); err != nil {
+		t.Fatalf("cancellation invalidated route: %v", err)
+	}
+}

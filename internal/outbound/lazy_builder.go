@@ -237,6 +237,10 @@ func (d *outboundDescriptor) getOutbound(ctx context.Context) (adapter.Outbound,
 	closed := d.closed
 	d.mu.Unlock()
 	if err != nil {
+		// Closing the descriptor cancels acquisition, not the caller's request.
+		if closed && ctx.Err() == nil {
+			return nil, nil, ErrOutboundBuilderClosed
+		}
 		return nil, nil, err
 	}
 	if closed || ctx.Err() != nil {
@@ -461,6 +465,7 @@ type CachedBuilder struct {
 
 	mu            sync.Mutex
 	entries       map[cacheKey]*cachedOutbound
+	owners        map[cacheKey]int
 	lru           list.List
 	buildSem      chan struct{}
 	pendingBuilds int
@@ -500,6 +505,7 @@ func NewCachedBuilder(builder OutboundBuilder, config CacheConfig) *CachedBuilde
 		builder:      builder,
 		config:       config,
 		entries:      make(map[cacheKey]*cachedOutbound),
+		owners:       make(map[cacheKey]int),
 		buildSem:     make(chan struct{}, config.BuildConcurrency),
 		stop:         make(chan struct{}),
 		done:         make(chan struct{}),
@@ -519,12 +525,19 @@ func (b *CachedBuilder) Build(rawOptions json.RawMessage, relayPlatformID ...str
 	}
 	raw := append(json.RawMessage(nil), rawOptions...)
 	key := makeCacheKey(raw, relayID)
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil, ErrOutboundBuilderClosed
+	}
+	b.owners[key]++
+	b.mu.Unlock()
 	return &outboundDescriptor{
 		metadata: metadata,
 		acquire: func(ctx context.Context) (adapter.Outbound, func(), error) {
 			return b.acquire(ctx, key, raw, relayID)
 		},
-		onClose: func() { b.retireKey(key, false) },
+		onClose: func() { b.releaseDescriptor(key) },
 	}, nil
 }
 
@@ -788,17 +801,21 @@ func (b *CachedBuilder) release(entry *cachedOutbound) {
 	b.closeTasks(closeTasks)
 }
 
-func (b *CachedBuilder) retireKey(key cacheKey, evict bool) {
+func (b *CachedBuilder) releaseDescriptor(key cacheKey) {
 	b.mu.Lock()
+	// Duplicate descriptors share the key; only the last owner retires its cache entry.
+	b.owners[key]--
+	if b.owners[key] > 0 {
+		b.mu.Unlock()
+		return
+	}
+	delete(b.owners, key)
 	entry := b.entries[key]
 	if entry == nil {
 		b.mu.Unlock()
 		return
 	}
 	entry.retired = true
-	if evict {
-		b.evictions++
-	}
 	b.removeEntryLocked(entry)
 	closeTasks := b.takeOutboundLocked(entry)
 	b.mu.Unlock()

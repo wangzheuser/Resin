@@ -77,6 +77,8 @@ type OutboundHTTPOptions struct {
 	// MaxResponseBytes bounds buffered response bodies. Zero uses the shared
 	// default limit.
 	MaxResponseBytes int64
+	// ForceHTTP1 prevents ALPN from turning an identity sample into an HTTP/2 stream.
+	ForceHTTP1 bool
 	// OnConnLifecycle is called with open/close lifecycle events to track connection
 	// lifecycle for metrics. Set by probe callers to count outbound connections;
 	// left nil for download callers (GeoIP, subscription) to exclude from stats.
@@ -114,10 +116,13 @@ func HTTPGetViaOutbound(
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dialCtx, cancel := ApplyDialDeadline(ctx)
 			defer cancel()
-			conn, err := outbound.DialContext(dialCtx, network, M.ParseSocksaddr(addr))
-			if err == nil {
-				err = CompleteEarlyHandshake(dialCtx, conn)
-			}
+			conn, err := DialWithSetup(dialCtx, func(lifetime context.Context) (net.Conn, error) {
+				conn, err := outbound.DialContext(lifetime, network, M.ParseSocksaddr(addr))
+				if err == nil {
+					err = CompleteEarlyHandshake(lifetime, conn)
+				}
+				return conn, err
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -129,6 +134,10 @@ func HTTPGetViaOutbound(
 		},
 		DisableKeepAlives: true,
 		ForceAttemptHTTP2: true,
+	}
+	if opts.ForceHTTP1 {
+		transport.Protocols = new(http.Protocols)
+		transport.Protocols.SetHTTP1(true)
 	}
 	defer transport.CloseIdleConnections()
 

@@ -365,7 +365,13 @@ func TestTunnelNeutralFeedbackKeepsRawResult(t *testing.T) {
 	} {
 		l := newRequestLifecycleFromMetadata(NoOpEventEmitter{}, "", "CONNECT", ProxyTypeForward, true)
 		var feedback int
-		session := &preparedTunnel{recordResult: func(ok bool, kind string, strong bool) {
+		observed := false
+		session := &preparedTunnel{observeResult: func(ok, noReply bool) {
+			observed = true
+			if ok != (tc.ok && tc.in > 0 && tc.out > 0) || noReply != (tc.out > 0 && tc.in == 0) {
+				t.Fatal("incorrect shadow evidence")
+			}
+		}, recordResult: func(ok bool, kind string, strong bool) {
 			if ok {
 				feedback++
 			} else if strong {
@@ -381,7 +387,7 @@ func TestTunnelNeutralFeedbackKeepsRawResult(t *testing.T) {
 		}
 		l.finishTunnel(session, relay)
 		l.finish()
-		if l.log.NetOK != tc.ok || l.log.UpstreamStage != tc.stage || feedback != tc.wantFeedback || l.finished.TunnelOutcome != tc.wantOutcome {
+		if !observed || l.log.NetOK != tc.ok || l.log.UpstreamStage != tc.stage || feedback != tc.wantFeedback || l.finished.TunnelOutcome != tc.wantOutcome {
 			t.Fatalf("%+v: feedback=%d outcome=%q", tc, feedback, l.finished.TunnelOutcome)
 		}
 	}
@@ -396,7 +402,7 @@ func TestTunnelClientWriteFailureDoesNotBlameUpstream(t *testing.T) {
 	defer peer.Close()
 	server, source := net.Pipe()
 	defer source.Close()
-	session := &preparedTunnel{upstreamConn: server, recordResult: func(bool, string, bool) { t.Fatal("client write changed upstream health") }}
+	session := &preparedTunnel{upstreamConn: server, observeResult: func(bool, bool) { t.Fatal("client write changed shadow evidence") }, recordResult: func(bool, string, bool) { t.Fatal("client write changed upstream health") }}
 	go func() { _, _ = source.Write([]byte("data")) }()
 	relay := pumpPreparedTunnelReader(&clientWriteErrorConn{client}, client, session, tunnelPumpOptions{requireBidirectionalTraffic: true, idleTimeout: time.Second})
 	l := newRequestLifecycleFromMetadata(NoOpEventEmitter{}, "", "CONNECT", ProxyTypeForward, true)

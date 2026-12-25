@@ -23,6 +23,7 @@ func allocationFixture(t *testing.T, policy platform.AllocationPolicy, sizes ...
 	for i, n := range sizes {
 		for j := 0; j < n; j++ {
 			h, e := newRoutableEntry(t, fmt.Sprintf(`{"i":%d,"j":%d}`, i, j), fmt.Sprintf("192.0.2.%d", i+1))
+			e.RecordEgressVerification(e.GetEgressIP(), time.Now(), true)
 			pool.addEntry(h, e)
 		}
 	}
@@ -282,6 +283,7 @@ func TestAllocationIPMigration(t *testing.T) {
 	entry, _ := pool.GetEntry(first.NodeHash)
 	addr := netip.MustParseAddr("2001:db8::5")
 	entry.SetEgressIP(addr)
+	entry.RecordEgressVerification(addr, time.Now(), true)
 	subLookup := func(string, node.Hash) (string, bool, []string, bool) { return "test", true, nil, true }
 	p.NotifyDirty(first.NodeHash, pool.GetEntry, subLookup, nil)
 	next, err := r.RouteRequestExcluding(p.Name, "b", "example.com", map[netip.Addr]struct{}{

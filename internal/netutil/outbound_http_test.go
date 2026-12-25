@@ -2,9 +2,12 @@ package netutil
 
 import (
 	"context"
+	"crypto/tls"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,7 +15,45 @@ import (
 	"time"
 
 	"github.com/Resinat/Resin/internal/testutil"
+	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
 )
+
+func TestHTTPGetViaOutboundHonorsIdentityHTTPProtocol(t *testing.T) {
+	for _, forceHTTP1 := range []bool{true, false} {
+		t.Run(fmt.Sprint(forceHTTP1), func(t *testing.T) {
+			protos := make(chan []string, 1)
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			srv.EnableHTTP2 = true
+			srv.TLS = &tls.Config{GetConfigForClient: func(info *tls.ClientHelloInfo) (*tls.Config, error) {
+				protos <- slices.Clone(info.SupportedProtos)
+				return nil, nil
+			}}
+			srv.StartTLS()
+			defer srv.Close()
+			ob := &protocolTestOutbound{}
+			_, _, err := HTTPGetViaOutbound(context.Background(), ob, srv.URL, OutboundHTTPOptions{ForceHTTP1: forceHTTP1})
+			if err == nil {
+				t.Fatal("test must not bypass self-signed certificate verification")
+			}
+			select {
+			case offered := <-protos:
+				if slices.Contains(offered, "h2") == forceHTTP1 {
+					t.Fatalf("offered ALPN protocols = %v, force HTTP/1 = %v", offered, forceHTTP1)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("did not capture actual TLS ClientHello")
+			}
+		})
+	}
+}
+
+type protocolTestOutbound struct{ adapter.Outbound }
+
+func (*protocolTestOutbound) DialContext(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, network, dst.String())
+}
 
 func TestHTTPGetViaTransportReusesConnection(t *testing.T) {
 	var requests atomic.Int32

@@ -1,8 +1,14 @@
 package egressintel
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"log"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -90,5 +96,253 @@ func TestScanDeduplicatesClassifiesAndVerifies(t *testing.T) {
 	pool.UpdateNodeEgressIP(stable.Hash, &changed, nil)
 	if plat.View().Contains(stable.Hash) {
 		t.Fatal("old classification survived real exit change")
+	}
+}
+
+func TestScanPrioritizesNeverVerifiedNodes(t *testing.T) {
+	ip := netip.MustParseAddr("1.1.1.1")
+	s := &Service{records: map[netip.Addr]model.EgressIntel{
+		ip: {NetworkType: "residential", ExpiresAt: time.Now().Add(time.Hour).Unix()},
+	}}
+	subs := topology.NewSubscriptionManager()
+	sub := subscription.NewSubscription("sub", "verification fairness", "", true, false)
+	subs.Register(sub)
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		SubLookup: subs.Lookup, MaxLatencyTableEntries: 4, MaxConsecutiveFailures: func() int { return 3 },
+	})
+	classified := platform.NewPlatform("classified", "classified", nil, nil)
+	classified.EgressFilter.ResidentialOnly = true
+	classified.EgressIntel = s.Lookup
+	pool.RegisterPlatform(classified)
+	create := func(i int) *node.NodeEntry {
+		raw := []byte(fmt.Sprintf(`{"type":"ss","server":"test-%d.example"}`, i))
+		hash := node.HashFromRawOptions(raw)
+		sub.ManagedNodes().StoreNode(hash, subscription.ManagedNode{Tags: []string{"test"}})
+		pool.AddNodeFromSub(hash, raw, sub.ID)
+		entry, _ := pool.GetEntry(hash)
+		outbound := testutil.NewNoopOutbound()
+		entry.Outbound.Store(&outbound)
+		entry.SetEgressIP(ip)
+		pool.RecordResult(hash, true)
+		if !entry.IsHealthy() || entry.IsDisabledBySubscriptions(pool.MakeSubLookup()) || !pool.MatchesPlatformLabels(classified, entry, pool.MakeSubLookup()) {
+			t.Fatalf("invalid fairness fixture: healthy=%v disabled=%v labels=%v", entry.IsHealthy(), entry.IsDisabledBySubscriptions(pool.MakeSubLookup()), pool.MatchesPlatformLabels(classified, entry, pool.MakeSubLookup()))
+		}
+		return entry
+	}
+	for i := 0; i < 40; i++ {
+		create(i).RecordEgressVerification(ip, time.Now().Add(-6*time.Minute), false)
+	}
+	pending := create(40)
+	intel, ok := s.Lookup(ip)
+	if !ok || !intel.Matches(classified.EgressFilter) {
+		t.Fatal("missing fixture intelligence")
+	}
+	var calls, firstChecks atomic.Int32
+	observe := func(_ context.Context, entry *node.NodeEntry) (netip.Addr, error) {
+		calls.Add(1)
+		if entry == pending {
+			firstChecks.Add(1)
+		}
+		return netip.Addr{}, errors.New("verification unavailable")
+	}
+	s.scan(context.Background(), pool, observe, nil)
+	if calls.Load() != verificationBatch || firstChecks.Load() != 1 || pending.EgressVerification().CheckedAt.IsZero() {
+		t.Fatalf("first verification starved: calls=%d first_checks=%d", calls.Load(), firstChecks.Load())
+	}
+	if pending.EgressVerification().Stable {
+		t.Fatal("a failed first verification was marked stable")
+	}
+}
+
+func TestByIPScanVerifiesWithoutClassificationAndResamplesMismatch(t *testing.T) {
+	for _, policy := range []platform.AllocationPolicy{
+		platform.AllocationPolicyPreferUnusedIP, platform.AllocationPolicyRoundRobinIP,
+		platform.AllocationPolicyRandomIP, platform.AllocationPolicyLeastConnections,
+	} {
+		for _, outcome := range []string{"stable", "mismatch_first", "mismatch_second", "failure", "outbound_changed"} {
+			t.Run(string(policy)+"/"+outcome, func(t *testing.T) {
+				s := &Service{}
+				pool := topology.NewGlobalNodePool(topology.PoolConfig{MaxLatencyTableEntries: 4, MaxConsecutiveFailures: func() int { return 3 }})
+				plat := platform.NewPlatform("test", "ByIP", nil, nil)
+				plat.AllocationPolicy = policy
+				pool.RegisterPlatform(plat)
+				raw := []byte(`{"type":"test-by-ip"}`)
+				hash := node.HashFromRawOptions(raw)
+				pool.AddNodeFromSub(hash, raw, "sub")
+				entry, _ := pool.GetEntry(hash)
+				outbound := testutil.NewNoopOutbound()
+				entry.Outbound.Store(&outbound)
+				ip := netip.MustParseAddr("1.1.1.1")
+				entry.SetEgressIP(ip)
+				entry.LatencyTable.Update("example.com", time.Millisecond, time.Minute)
+				pool.RecordResult(hash, true)
+				var calls, resamples atomic.Int32
+				observe := func(_ context.Context, got *node.NodeEntry) (netip.Addr, error) {
+					if got != entry {
+						t.Error("verification changed node instance")
+					}
+					n := calls.Add(1)
+					if outcome == "failure" {
+						return netip.Addr{}, errors.New("probe failed")
+					}
+					if outcome == "outbound_changed" && n == 1 {
+						replacement := testutil.NewNoopOutbound()
+						entry.Outbound.Store(&replacement)
+					}
+					if outcome == "mismatch_first" || (outcome == "mismatch_second" && n == 2) {
+						return netip.MustParseAddr("1.0.0.1"), nil
+					}
+					return ip, nil
+				}
+				s.scan(context.Background(), pool, observe, func(got node.Hash) {
+					if got != hash {
+						t.Error("resample changed node")
+					}
+					resamples.Add(1)
+				})
+				wantCalls := int32(2)
+				if outcome == "failure" || outcome == "mismatch_first" || outcome == "outbound_changed" {
+					wantCalls = 1
+				}
+				wantResamples := int32(0)
+				if outcome == "mismatch_first" || outcome == "mismatch_second" {
+					wantResamples = 1
+				}
+				stable := outcome == "stable"
+				if calls.Load() != wantCalls || resamples.Load() != wantResamples || entry.EgressVerification().Stable != stable || plat.View().Contains(hash) != stable {
+					t.Fatalf("identity outcome=%s calls=%d resamples=%d stable=%v routable=%v", outcome, calls.Load(), resamples.Load(), entry.EgressVerification().Stable, plat.View().Contains(hash))
+				}
+				if outcome == "outbound_changed" && !entry.EgressVerification().CheckedAt.IsZero() {
+					t.Fatal("outbound generation inherited old verification")
+				}
+			})
+		}
+	}
+}
+
+func TestByIPServiceColdStartWarmsUpWithoutRoutingOrClassification(t *testing.T) {
+	s := &Service{}
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{MaxLatencyTableEntries: 4, MaxConsecutiveFailures: func() int { return 3 }})
+	plat := platform.NewPlatform("test", "ByIP", nil, nil)
+	plat.AllocationPolicy = platform.AllocationPolicyPreferUnusedIP
+	pool.RegisterPlatform(plat)
+	raw := []byte(`{"type":"cold-by-ip"}`)
+	hash := node.HashFromRawOptions(raw)
+	pool.AddNodeFromSub(hash, raw, "sub")
+	entry, _ := pool.GetEntry(hash)
+	outbound := testutil.NewNoopOutbound()
+	entry.Outbound.Store(&outbound)
+	ip := netip.MustParseAddr("1.1.1.1")
+	entry.SetEgressIP(ip)
+	entry.LatencyTable.Update("example.com", time.Millisecond, time.Minute)
+	pool.RecordResult(hash, true)
+	var calls atomic.Int32
+	s.Start(pool, func(context.Context, *node.NodeEntry) (netip.Addr, error) {
+		calls.Add(1)
+		return ip, nil
+	}, nil)
+	t.Cleanup(s.Stop)
+	deadline := time.Now().Add(2 * time.Second)
+	for !plat.View().Contains(hash) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if calls.Load() != 2 || !entry.EgressVerification().Stable || !plat.View().Contains(hash) {
+		t.Fatalf("cold identity did not warm up: calls=%d stable=%v routable=%v", calls.Load(), entry.EgressVerification().Stable, plat.View().Contains(hash))
+	}
+}
+
+func TestVerificationCompletionLogIsAnonymous(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	s := &Service{}
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{MaxLatencyTableEntries: 4, MaxConsecutiveFailures: func() int { return 3 }})
+	plat := platform.NewPlatform("test", "private-platform-label", nil, nil)
+	plat.AllocationPolicy = platform.AllocationPolicyPreferUnusedIP
+	pool.RegisterPlatform(plat)
+	raw := []byte(`{"type":"test","server":"192.0.2.9","auth_key":"test-auth-marker"}`)
+	hash := node.HashFromRawOptions(raw)
+	pool.AddNodeFromSub(hash, raw, "private-subscription-label")
+	entry, _ := pool.GetEntry(hash)
+	outbound := testutil.NewNoopOutbound()
+	entry.Outbound.Store(&outbound)
+	ip := netip.MustParseAddr("1.1.1.1")
+	entry.SetEgressIP(ip)
+	pool.RecordResult(hash, true)
+	s.scan(context.Background(), pool, func(context.Context, *node.NodeEntry) (netip.Addr, error) {
+		return netip.Addr{}, errors.New("test-auth-marker 192.0.2.9 https://test-user:test-auth-marker@example.test")
+	}, nil)
+	text := output.String()
+	digest := sha256.Sum256([]byte(hash.Hex()))
+	if !strings.Contains(text, fmt.Sprintf("node=%x", digest[:6])) || !strings.Contains(text, "stable=false") ||
+		!strings.Contains(text, "result=probe_error") || !strings.Contains(text, "checked=") || strings.Count(text, "\n") != 1 {
+		t.Fatal("missing one bounded verification completion record")
+	}
+	for _, private := range []string{hash.Hex(), ip.String(), "192.0.2.9", "test-auth-marker", "private-platform-label", "private-subscription-label", "test-user"} {
+		if strings.Contains(text, private) {
+			t.Fatal("verification completion leaked private source data")
+		}
+	}
+}
+
+func TestScanOrdersPendingBySuccessfulSampleAge(t *testing.T) {
+	s := &Service{}
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{MaxLatencyTableEntries: 4, MaxConsecutiveFailures: func() int { return 3 }})
+	plat := platform.NewPlatform("test", "ByIP", nil, nil)
+	plat.AllocationPolicy = platform.AllocationPolicyPreferUnusedIP
+	pool.RegisterPlatform(plat)
+	ip := netip.MustParseAddr("1.1.1.1")
+	create := func(i int, sample time.Time) *node.NodeEntry {
+		raw := []byte(fmt.Sprintf(`{"type":"test","server":"warmup-%d.example"}`, i))
+		hash := node.HashFromRawOptions(raw)
+		pool.AddNodeFromSub(hash, raw, "sub")
+		entry, _ := pool.GetEntry(hash)
+		outbound := testutil.NewNoopOutbound()
+		entry.Outbound.Store(&outbound)
+		entry.SetEgressIP(ip)
+		entry.LastEgressUpdate.Store(sample.UnixNano())
+		entry.LatencyTable.Update("example.com", time.Millisecond, time.Minute)
+		pool.RecordResult(hash, true)
+		return entry
+	}
+	for i := 0; i < 48; i++ {
+		create(i, time.Now())
+	}
+	historical := create(48, time.Now().Add(-24*time.Hour))
+	s.scan(context.Background(), pool, func(context.Context, *node.NodeEntry) (netip.Addr, error) {
+		return ip, nil
+	}, nil)
+	if !historical.EgressVerification().Stable {
+		t.Fatal("newly recovered inventory displaced the historical pending path")
+	}
+}
+
+func TestScanRechecksSameIPOutboundOwnerImmediately(t *testing.T) {
+	s := &Service{}
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{MaxLatencyTableEntries: 4, MaxConsecutiveFailures: func() int { return 3 }})
+	plat := platform.NewPlatform("test", "ByIP", nil, nil)
+	plat.AllocationPolicy = platform.AllocationPolicyPreferUnusedIP
+	pool.RegisterPlatform(plat)
+	raw := []byte(`{"type":"test-owner-recheck"}`)
+	hash := node.HashFromRawOptions(raw)
+	pool.AddNodeFromSub(hash, raw, "sub")
+	entry, _ := pool.GetEntry(hash)
+	first := testutil.NewNoopOutbound()
+	entry.Outbound.Store(&first)
+	ip := netip.MustParseAddr("1.1.1.1")
+	entry.SetEgressIP(ip)
+	entry.LatencyTable.Update("example.com", time.Millisecond, time.Minute)
+	pool.RecordResult(hash, true)
+	entry.RecordEgressVerification(ip, time.Now(), true)
+	second := testutil.NewNoopOutbound()
+	entry.Outbound.Store(&second)
+	var calls atomic.Int32
+	s.scan(context.Background(), pool, func(context.Context, *node.NodeEntry) (netip.Addr, error) {
+		calls.Add(1)
+		return ip, nil
+	}, nil)
+	if calls.Load() != 2 || !plat.AllowsEgress(entry, ip) || !plat.View().Contains(hash) {
+		t.Fatalf("fresh old-owner timestamp suppressed immediate recheck: calls=%d", calls.Load())
 	}
 }

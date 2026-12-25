@@ -2,6 +2,7 @@ package node
 
 import (
 	"encoding/json"
+	"math"
 	"net/netip"
 	"regexp"
 	"strings"
@@ -198,6 +199,29 @@ func matchesAll(s string, regexes []*regexp.Regexp) bool {
 
 // --- Condition helpers for platform filtering ---
 
+// RecordHealth serializes success and failure as one transition per node.
+func (e *NodeEntry) RecordHealth(success bool, threshold int) (changed, circuitChanged bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if success {
+		changed = e.FailureCount.Swap(0) != 0
+		circuitChanged = e.CircuitOpenSince.Swap(0) != 0
+	} else {
+		threshold = min(math.MaxInt32, max(1, threshold))
+		count := e.FailureCount.Load()
+		if int(count) < threshold {
+			count++
+			e.FailureCount.Store(count)
+			changed = true
+		}
+		if int(count) >= threshold && !e.IsCircuitOpen() {
+			e.CircuitOpenSince.Store(time.Now().UnixNano())
+			circuitChanged = true
+		}
+	}
+	return changed || circuitChanged, circuitChanged
+}
+
 // IsCircuitOpen returns true if the node is currently circuit-broken.
 func (e *NodeEntry) IsCircuitOpen() bool {
 	return e.CircuitOpenSince.Load() != 0
@@ -246,6 +270,7 @@ type EgressVerification struct {
 	IP        netip.Addr
 	CheckedAt time.Time
 	Stable    bool
+	Outbound  *adapter.Outbound `json:"-"`
 }
 
 func (e *NodeEntry) EgressVerification() EgressVerification {
@@ -256,11 +281,18 @@ func (e *NodeEntry) EgressVerification() EgressVerification {
 }
 
 func (e *NodeEntry) RecordEgressVerification(ip netip.Addr, checkedAt time.Time, stable bool) {
+	e.RecordEgressVerificationForOutbound(ip, checkedAt, stable, e.Outbound.Load())
+}
+
+// Bind asynchronous samples to their owner so a same-IP replacement cannot inherit them.
+func (e *NodeEntry) RecordEgressVerificationForOutbound(ip netip.Addr, checkedAt time.Time, stable bool, expectedOutbound *adapter.Outbound) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.GetEgressIP() == ip {
-		e.egressVerification.Store(&EgressVerification{ip, checkedAt, stable})
+	if e.GetEgressIP() != ip || e.Outbound.Load() != expectedOutbound {
+		return false
 	}
+	e.egressVerification.Store(&EgressVerification{IP: ip, CheckedAt: checkedAt, Stable: stable, Outbound: expectedOutbound})
+	return e.Outbound.Load() == expectedOutbound
 }
 
 // GetEgressRegion returns the node's stored region from probe metadata,

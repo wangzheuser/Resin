@@ -1,0 +1,159 @@
+package netutil
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing/common"
+	N "github.com/sagernet/sing/common/network"
+)
+
+func TestDialWithSetupBoundsUncooperativeDialer(t *testing.T) {
+	setup, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	started := time.Now()
+	stream, err := DialWithSetup(setup, func(context.Context) (net.Conn, error) {
+		time.Sleep(150 * time.Millisecond)
+		return conn, nil
+	})
+	if stream != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(started) >= 100*time.Millisecond {
+		t.Fatalf("dial ignored the actual setup budget: stream=%v err=%v elapsed=%v", stream, err, time.Since(started))
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("late dial leaked its connection: %v", err)
+	}
+}
+
+func TestDialWithSetupLifetimeOutlivesBudget(t *testing.T) {
+	setup, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	var lifetime context.Context
+	stream, err := DialWithSetup(setup, func(ctx context.Context) (net.Conn, error) {
+		lifetime = ctx
+		context.AfterFunc(ctx, func() { _ = conn.Close() })
+		return conn, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	<-setup.Done()
+	if lifetime.Err() != nil {
+		t.Fatalf("completed stream expired with setup: %v", lifetime.Err())
+	}
+	_ = stream.SetDeadline(time.Now().Add(time.Second))
+	go func() { _, _ = io.Copy(peer, peer) }()
+	if _, err := stream.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	var reply [2]byte
+	if _, err := io.ReadFull(stream, reply[:]); err != nil || string(reply[:]) != "ok" {
+		t.Fatalf("stream failed past setup budget: %q %v", reply, err)
+	}
+	_ = stream.Close()
+	if lifetime.Err() == nil {
+		t.Fatal("connection close did not release lifetime context")
+	}
+}
+
+func TestDialWithSetupCancellationClosesReturnedConnection(t *testing.T) {
+	setup, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	start := time.Now()
+	stream, err := DialWithSetup(setup, func(ctx context.Context) (net.Conn, error) {
+		<-ctx.Done()
+		return conn, nil
+	})
+	if stream != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 250*time.Millisecond {
+		t.Fatalf("setup cancellation contract: stream=%v err=%v", stream, err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("canceled setup leaked its returned connection: %v", err)
+	}
+}
+
+func TestDialWithSetupErrorClosesPartialConnection(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	want := errors.New("dial failed")
+	var lifetime context.Context
+	stream, err := DialWithSetup(context.Background(), func(ctx context.Context) (net.Conn, error) {
+		lifetime = ctx
+		return conn, want
+	})
+	if stream != nil || !errors.Is(err, want) || lifetime.Err() == nil {
+		t.Fatalf("partial dial cleanup: stream=%v err=%v lifetime=%v", stream, err, lifetime.Err())
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("failed setup leaked its partial connection: %v", err)
+	}
+}
+
+type lifetimeHalfCloseConn struct {
+	net.Conn
+	reads, writes, closes atomic.Int32
+	once                  sync.Once
+}
+
+func (c *lifetimeHalfCloseConn) CloseWrite() error { c.writes.Add(1); return nil }
+func (c *lifetimeHalfCloseConn) CloseRead() error  { c.reads.Add(1); return nil }
+func (*lifetimeHalfCloseConn) NeedHandshake() bool { return true }
+func (c *lifetimeHalfCloseConn) Close() error {
+	c.once.Do(func() { c.closes.Add(1); _ = c.Conn.Close() })
+	return nil
+}
+
+func TestDialWithSetupPreservesHalfCloseAndUpstream(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	inner := &lifetimeHalfCloseConn{Conn: conn}
+	stream, err := DialWithSetup(context.Background(), func(context.Context) (net.Conn, error) { return inner, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if early, ok := common.Cast[N.EarlyConn](stream); !ok || !early.NeedHandshake() {
+		t.Fatal("lifetime wrapper hid the upstream early-connection interface")
+	}
+	if err := stream.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.(interface{ CloseRead() error }).CloseRead(); err != nil {
+		t.Fatal(err)
+	}
+	if inner.reads.Load() != 1 || inner.writes.Load() != 1 || inner.closes.Load() != 0 {
+		t.Fatal("half-close was swallowed or prematurely closed the stream")
+	}
+	_ = stream.Close()
+	_ = stream.Close()
+	if inner.closes.Load() != 1 {
+		t.Fatal("lifetime wrapper did not close exactly once")
+	}
+}
+
+func TestDialWithSetupRejectsExpiredAndNilConnections(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	if stream, err := DialWithSetup(ctx, func(context.Context) (net.Conn, error) { called = true; return nil, nil }); stream != nil || !errors.Is(err, context.Canceled) || called {
+		t.Fatal("expired setup invoked the outbound dial")
+	}
+	if stream, err := DialWithSetup(context.Background(), func(context.Context) (net.Conn, error) { return nil, nil }); stream != nil || err == nil {
+		t.Fatal("nil successful connection was accepted")
+	}
+}

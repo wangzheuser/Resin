@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,12 +47,166 @@ func (n *noopOutbound) Type() string { return "noop" }
 func TestOutboundTransportPool_ReusesByNodeHash(t *testing.T) {
 	pool := newOutboundTransportPool()
 	hash := node.Hash{1}
+	ob := &noopOutbound{}
 
-	t1 := pool.Get(hash, &noopOutbound{}, nil)
-	t2 := pool.Get(hash, &noopOutbound{}, nil)
+	t1 := pool.Get(hash, ob, nil)
+	t2 := pool.Get(hash, ob, nil)
 
 	if t1 != t2 {
 		t.Fatal("expected same transport instance for identical node hash")
+	}
+}
+
+func TestOutboundTransportPool_ReplacesChangedOutbound(t *testing.T) {
+	pool := newOutboundTransportPool()
+	defer pool.CloseAll()
+	hash := node.Hash{1}
+	oldErr, newErr := errors.New("old outbound"), errors.New("new outbound")
+	old := &mockOutbound{dialFunc: func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		return nil, oldErr
+	}}
+	next := &mockOutbound{dialFunc: func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		return nil, newErr
+	}}
+	oldTransport := pool.Get(hash, old, nil)
+	transport := pool.Get(hash, next, nil)
+	if _, err := transport.DialContext(context.Background(), "tcp", "example.test:443"); !errors.Is(err, newErr) {
+		t.Fatalf("replacement transport dialed wrong outbound: %v", err)
+	}
+	if transport == oldTransport {
+		t.Fatal("changed outbound reused old transport")
+	}
+	if pool.Get(hash, next, nil) != transport {
+		t.Fatal("same outbound did not retain its transport")
+	}
+	if got := pool.transportCount(); got != 1 {
+		t.Fatalf("transport count = %d, want 1", got)
+	}
+}
+
+type uncomparableTransportOutbound struct {
+	adapter.Outbound
+	labels []string
+	err    error
+}
+
+func (o uncomparableTransportOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, o.err
+}
+
+func TestOutboundTransportPool_UncomparableOutbound(t *testing.T) {
+	for _, nested := range []bool{false, true} {
+		t.Run(map[bool]string{false: "slice_field", true: "nested_interface"}[nested], func(t *testing.T) {
+			pool := newOutboundTransportPool()
+			defer pool.CloseAll()
+			hash := node.Hash{1}
+			newErr := errors.New("new outbound")
+			var old adapter.Outbound = uncomparableTransportOutbound{labels: []string{"old"}, err: errors.New("old outbound")}
+			var next adapter.Outbound = uncomparableTransportOutbound{labels: []string{"new"}, err: newErr}
+			if nested {
+				// The outer struct type is comparable, but its interface value is not.
+				old = struct{ adapter.Outbound }{old}
+				next = struct{ adapter.Outbound }{next}
+			}
+			previous := pool.Get(hash, old, nil)
+			transport := pool.Get(hash, next, nil)
+			if _, err := transport.DialContext(context.Background(), "tcp", "example.test:443"); !errors.Is(err, newErr) {
+				t.Fatalf("uncomparable replacement dialed wrong outbound: %v", err)
+			}
+			if previous == transport {
+				t.Fatal("uncomparable outbound reused unverified transport identity")
+			}
+		})
+	}
+}
+
+type transportCloseHookConn struct {
+	net.Conn
+	onClose func()
+	once    sync.Once
+}
+
+func (c *transportCloseHookConn) Close() error {
+	c.once.Do(c.onClose)
+	return c.Conn.Close()
+}
+
+func TestOutboundTransportPool_ReplacementClosesIdleOutsideLock(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	pool := newOutboundTransportPool()
+	defer pool.CloseAll()
+	closed := make(chan bool, 1)
+	old := &mockOutbound{dialFunc: func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+		var dialer net.Dialer
+		conn, err := dialer.DialContext(ctx, network, dst.String())
+		if err != nil {
+			return nil, err
+		}
+		return &transportCloseHookConn{Conn: conn, onClose: func() {
+			unlocked := pool.mu.TryLock()
+			if unlocked {
+				pool.mu.Unlock()
+			}
+			closed <- unlocked
+		}}, nil
+	}}
+	transport := pool.Get(node.Hash{1}, old, nil)
+	if _, _, err := netutil.HTTPGetViaTransport(context.Background(), transport, srv.URL, netutil.OutboundHTTPOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pool.Get(node.Hash{1}, &noopOutbound{}, nil)
+	select {
+	case unlocked := <-closed:
+		if !unlocked {
+			t.Fatal("old connection closed while pool mutex was held")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replacement did not close old idle connection")
+	}
+}
+
+func TestOutboundTransportPool_ReplacementPreservesActiveRequest(t *testing.T) {
+	started, finish := make(chan struct{}), make(chan struct{})
+	var release sync.Once
+	releaseRequest := func() { release.Do(func() { close(finish) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-finish
+		_, _ = io.WriteString(w, "active response")
+	}))
+	defer srv.Close()
+	defer releaseRequest()
+	pool := newOutboundTransportPool()
+	defer pool.CloseAll()
+	old := &mockOutbound{dialFunc: func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, dst.String())
+	}}
+	transport := pool.Get(node.Hash{1}, old, nil)
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		body, _, err := netutil.HTTPGetViaTransport(ctx, transport, srv.URL, netutil.OutboundHTTPOptions{})
+		if err == nil && string(body) != "active response" {
+			err = errors.New("active request response was changed")
+		}
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active request did not start")
+	}
+	if next := pool.Get(node.Hash{1}, &noopOutbound{}, nil); next == transport {
+		t.Fatal("replacement did not create a new transport")
+	}
+	releaseRequest()
+	if err := <-done; err != nil {
+		t.Fatalf("replacement interrupted active request: %v", err)
 	}
 }
 
@@ -145,6 +300,27 @@ func TestOutboundTransportPool_BoundsRetainedNodeTransports(t *testing.T) {
 	}
 }
 
+func TestOutboundTransportPool_ReplacementKeepsOtherNodeTransport(t *testing.T) {
+	pool := newOutboundTransportPoolWithConfig(OutboundTransportConfig{MaxTransports: 2})
+	defer pool.CloseAll()
+	otherOutbound := &noopOutbound{}
+	other := pool.Get(node.Hash{1}, otherOutbound, nil)
+	_ = pool.Get(node.Hash{2}, &noopOutbound{}, nil)
+	for i := 0; i < 5; i++ {
+		pool.Get(node.Hash{2}, &mockOutbound{}, nil)
+	}
+	if pool.Get(node.Hash{1}, otherOutbound, nil) != other {
+		t.Fatal("replacing one node evicted an unrelated node transport")
+	}
+	if count := pool.transportCount(); count != 2 {
+		t.Fatalf("transport count = %d, want 2", count)
+	}
+	pool.Evict(node.Hash{2})
+	if len(pool.order) != 1 {
+		t.Fatalf("transport order retained evicted node: %d entries", len(pool.order))
+	}
+}
+
 func TestOutboundTransportPool_CloseAllClearsEntries(t *testing.T) {
 	pool := newOutboundTransportPool()
 	ob := &noopOutbound{}
@@ -162,18 +338,18 @@ func TestOutboundTransportPool_CloseAllClearsEntries(t *testing.T) {
 	}
 }
 
-func TestOutboundTransportPool_DialHasDeadline(t *testing.T) {
+func TestOutboundTransportPool_DialHonorsSetupBudget(t *testing.T) {
 	pool := newOutboundTransportPool()
 	defer pool.CloseAll()
-	hasDeadline := false
 	ob := &mockOutbound{dialFunc: func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
-		_, hasDeadline = ctx.Deadline()
-		return nil, errors.New("test dial finished")
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}}
 	transport := pool.Get(node.Hash{1}, ob, nil)
-	_, _ = transport.DialContext(netutil.WithDialDeadline(context.Background(), time.Now().Add(time.Second)), "tcp", "example.test:443")
-	if !hasDeadline {
-		t.Fatal("outbound dial has no deadline after HTTP transport detaches request cancellation")
+	start := time.Now()
+	_, err := transport.DialContext(netutil.WithDialDeadline(context.Background(), start.Add(30*time.Millisecond)), "tcp", "example.test:443")
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 250*time.Millisecond {
+		t.Fatalf("outbound dial ignored setup budget: %v", err)
 	}
 	if transport.TLSHandshakeTimeout <= 0 {
 		t.Fatal("TLS handshake has no timeout after HTTP transport detaches request cancellation")

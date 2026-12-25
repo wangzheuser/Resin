@@ -14,14 +14,24 @@ import (
 	"time"
 
 	"github.com/Resinat/Resin/internal/model"
+	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
 	M "github.com/sagernet/sing/common/metadata"
 )
+
+func verifyAllocationNodes(env *proxyE2EEnv) {
+	now := time.Now()
+	env.pool.RangeNodes(func(_ node.Hash, entry *node.NodeEntry) bool {
+		entry.RecordEgressVerification(entry.GetEgressIP(), now, true)
+		return true
+	})
+}
 
 func allocationEnv(t *testing.T, policy platform.AllocationPolicy) *proxyE2EEnv {
 	t.Helper()
 	env := newProxyE2EEnv(t)
 	addProxySessionTestNode(t, env, `{"type":"stub","server":"127.0.0.2","server_port":2}`, "203.0.113.20")
+	verifyAllocationNodes(env)
 	plat := platform.NewPlatform("plat-id", "plat", nil, nil)
 	plat.StickyTTLNs = int64(time.Hour)
 	plat.AllocationPolicy = policy
@@ -90,6 +100,7 @@ func TestAllocationStreamingRequest(t *testing.T) {
 				t.Fatal(err)
 			}
 			addProxySessionTestNode(t, env, `{"type":"stub","server":"127.0.0.2","server_port":2}`, "203.0.113.20")
+			verifyAllocationNodes(env)
 			plat := platform.NewPlatform("plat-id", "plat", nil, nil)
 			plat.AllocationPolicy = platform.AllocationPolicyLeastConnections
 			if err := env.pool.ReplacePlatform(plat); err != nil {
@@ -164,6 +175,7 @@ func TestAllocationTunnelRetryTransfersOccupancy(t *testing.T) {
 	defer conn.Close()
 	_, second := addFailoverNode(t, env, `{"type":"stub","server":"127.0.0.2","server_port":2}`, "203.0.113.20",
 		func(context.Context, string, M.Socksaddr) (net.Conn, error) { return conn, nil })
+	verifyAllocationNodes(env)
 	plat := platform.NewPlatform("plat-id", "plat", nil, nil)
 	plat.AllocationPolicy = platform.AllocationPolicyLeastConnections
 	if err := env.pool.ReplacePlatform(plat); err != nil {
@@ -218,6 +230,7 @@ func TestAllocationThirtyBlockedRequests(t *testing.T) {
 	for i := 1; i <= 2; i++ {
 		addFailoverNode(t, env, fmt.Sprintf(`{"type":"stub","server":"127.0.0.%d","server_port":2}`, i+1), fmt.Sprintf("203.0.113.%d", 10+i), dial(i))
 	}
+	verifyAllocationNodes(env)
 	plat := platform.NewPlatform("plat-id", "plat", nil, nil)
 	plat.AllocationPolicy = platform.AllocationPolicyLeastConnections
 	if err := env.pool.ReplacePlatform(plat); err != nil {

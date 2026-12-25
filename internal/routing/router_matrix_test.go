@@ -260,7 +260,7 @@ func TestChooseSameIPRotationCandidate_PicksLowestLatency(t *testing.T) {
 		func(_ netip.Addr) string { return "" },
 	)
 
-	hash, ok := chooseSameIPRotationCandidate(
+	hash, entry, ok := chooseSameIPRotationCandidate(
 		plat,
 		pool,
 		netip.MustParseAddr("198.51.100.77"),
@@ -271,7 +271,7 @@ func TestChooseSameIPRotationCandidate_PicksLowestLatency(t *testing.T) {
 	if !ok {
 		t.Fatal("expected same-ip rotation candidate")
 	}
-	if hash != candidateB {
+	if hash != candidateB || entry != entryB {
 		t.Fatalf("expected lowest-latency candidate %s, got %s", candidateB.Hex(), hash.Hex())
 	}
 }

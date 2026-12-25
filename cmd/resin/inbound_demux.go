@@ -41,13 +41,16 @@ type inboundDemuxServer struct {
 	maxActiveConns int
 	baseCtx        context.Context
 	cancelBase     context.CancelFunc
+	forceTunnels   context.CancelFunc
 }
 
 func newInboundDemuxServer(httpServer *http.Server, socksHandler inboundConnHandler) *inboundDemuxServer {
 	if httpServer == nil {
 		httpServer = &http.Server{Handler: http.NotFoundHandler()}
 	}
-	return &inboundDemuxServer{
+	tunnels, force := context.WithCancel(context.Background())
+	s := &inboundDemuxServer{
+		forceTunnels:   force,
 		httpServer:     httpServer,
 		httpListener:   newConnChannelListener(),
 		socksHandler:   socksHandler,
@@ -55,6 +58,31 @@ func newInboundDemuxServer(httpServer *http.Server, socksHandler inboundConnHand
 		sniffConns:     make(map[net.Conn]struct{}),
 		maxActiveConns: inboundDemuxMaxActiveConns,
 	}
+	// net/http stops tracking a connection at Hijack, before its handler releases the outbound.
+	handler := httpServer.Handler
+	if handler == nil {
+		handler = http.DefaultServeMux
+	}
+	httpServer.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect || r.Header.Get("Upgrade") != "" {
+			s.mu.Lock()
+			if s.shuttingDown {
+				s.mu.Unlock()
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			s.workerWG.Add(1)
+			s.mu.Unlock()
+			defer s.workerWG.Done()
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			stop := context.AfterFunc(tunnels, cancel)
+			defer stop()
+			r = r.WithContext(ctx)
+		}
+		handler.ServeHTTP(w, r)
+	})
+	return s
 }
 
 func (s *inboundDemuxServer) SetMaxActiveConns(limit int) {
@@ -283,6 +311,9 @@ func (s *inboundDemuxServer) closeSniffConns() {
 }
 
 func (s *inboundDemuxServer) closeActiveConns() {
+	if s.forceTunnels != nil {
+		s.forceTunnels()
+	}
 	s.mu.Lock()
 	conns := make([]net.Conn, 0, len(s.activeConns))
 	for conn := range s.activeConns {

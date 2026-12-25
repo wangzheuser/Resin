@@ -1,14 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Resinat/Resin/internal/config"
+	"github.com/Resinat/Resin/internal/egressintel"
 	"github.com/Resinat/Resin/internal/metrics"
 	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
@@ -120,6 +124,9 @@ func testRestartWithAllocation(t *testing.T, policy string) {
 		t.Fatal("node latency table should be initialized")
 	}
 	entry1.LatencyTable.Update(latencyHost, 60*time.Millisecond, 5*time.Minute)
+	if platform.ParseAllocationPolicy(policy).ByIP() {
+		entry1.RecordEgressVerification(egressIP, time.Now(), true)
+	}
 	pool1.NotifyNodeDirty(hash)
 
 	plat1, ok := pool1.GetPlatform(platformID)
@@ -271,6 +278,33 @@ func testRestartWithAllocation(t *testing.T, policy string) {
 	plat2, _ := pool2.GetPlatform(platformID)
 	if string(plat2.AllocationPolicy) != policy || router2.SnapshotIPLoad(platformID)[egressIP] != 1 {
 		t.Fatal("allocation policy or sticky load lost on restart")
+	}
+	if plat2.AllocationPolicy.ByIP() {
+		if !entry2.EgressVerification().CheckedAt.IsZero() || plat2.AllowsEgress(entry2, egressIP) || plat2.View().Contains(hash) {
+			t.Fatal("restart inherited an unverified ByIP checkpoint")
+		}
+		if _, err := router2.RouteRequest(platformName, account, "https://example.com/restart"); !errors.Is(err, routing.ErrNoAvailableNodes) {
+			t.Fatalf("pending ByIP identity must reject traffic: %v", err)
+		}
+		pendingLease := router2.ReadLease(model.LeaseKey{PlatformID: platformID, Account: account})
+		if pendingLease == nil || pendingLease.NodeHash != restoredLease.NodeHash || pendingLease.EgressIP != restoredLease.EgressIP ||
+			pendingLease.CreatedAtNs != restoredLease.CreatedAtNs || pendingLease.ExpiryNs != restoredLease.ExpiryNs || router2.SnapshotIPLoad(platformID)[egressIP] != 1 {
+			t.Fatal("pending validation deleted or changed the restored sticky lease")
+		}
+		var observations atomic.Int32
+		verifier := &egressintel.Service{}
+		verifier.Start(pool2, func(context.Context, *node.NodeEntry) (netip.Addr, error) {
+			observations.Add(1)
+			return egressIP, nil
+		}, nil)
+		t.Cleanup(verifier.Stop)
+		deadline := time.Now().Add(2 * time.Second)
+		for !plat2.View().Contains(hash) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if observations.Load() != 2 || !entry2.EgressVerification().Stable {
+			t.Fatal("independent restart identity verification did not complete")
+		}
 	}
 	if !plat2.View().Contains(hash) {
 		t.Fatal("node should be routable after restart rebuild")

@@ -20,13 +20,22 @@ func ValidateEgressFilter(filter model.EgressFilter) error {
 }
 
 func (p *Platform) AllowsEgress(entry *node.NodeEntry, ip netip.Addr) bool {
-	if !p.EgressFilter.Active() {
+	if !p.EgressFilter.Active() && !p.AllocationPolicy.ByIP() {
 		return true
+	}
+	if entry == nil || !ip.IsValid() || entry.GetEgressIP() != ip {
+		return false
 	}
 	now := time.Now()
 	verification := entry.EgressVerification()
-	if p.EgressIntel == nil || !ip.IsValid() || verification.IP != ip || !verification.Stable ||
+	if verification.IP != ip || verification.Outbound != entry.Outbound.Load() || !verification.Stable ||
 		!now.Before(verification.CheckedAt.Add(EgressVerificationTTL)) {
+		return false
+	}
+	if !p.EgressFilter.Active() {
+		return true
+	}
+	if p.EgressIntel == nil {
 		return false
 	}
 	intel, ok := p.EgressIntel(ip)

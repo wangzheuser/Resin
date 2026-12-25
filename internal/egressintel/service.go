@@ -2,6 +2,7 @@ package egressintel
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"log"
 	"net/netip"
@@ -109,13 +110,16 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 	}
 	s.mu.Unlock()
 
-	var restricted []*platform.Platform
+	var restricted, verificationPlatforms []*platform.Platform
 	pool.RangePlatforms(func(plat *platform.Platform) bool {
 		if plat.EgressFilter.Active() {
 			restricted = append(restricted, plat)
+		} else if plat.AllocationPolicy.ByIP() {
+			verificationPlatforms = append(verificationPlatforms, plat)
 		}
 		return true
 	})
+	verificationPlatforms = append(verificationPlatforms, restricted...)
 	ips := make(map[netip.Addr]struct{})
 	nodes := make([]*node.NodeEntry, 0)
 	subLookup := pool.MakeSubLookup()
@@ -123,7 +127,7 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 		ip := entry.GetEgressIP().Unmap()
 		if isPublicIP(ip) && entry.IsHealthy() && !entry.IsDisabledBySubscriptions(subLookup) {
 			ips[ip] = struct{}{}
-			if len(restricted) > 0 {
+			if len(verificationPlatforms) > 0 {
 				nodes = append(nodes, entry)
 			}
 		}
@@ -135,14 +139,18 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 	}
 
 	type candidate struct {
-		entry *node.NodeEntry
-		ip    netip.Addr
-		dueAt time.Time
+		entry      *node.NodeEntry
+		ip         netip.Addr
+		dueAt      time.Time
+		lastSample int64
 	}
 	var candidates []candidate
 	for _, entry := range nodes {
 		ip := entry.GetEgressIP().Unmap()
 		previous := entry.EgressVerification()
+		if previous.Outbound != entry.Outbound.Load() {
+			previous = node.EgressVerification{}
+		}
 		checkAfter := 5 * time.Minute
 		if previous.Stable {
 			checkAfter = platform.EgressVerificationTTL * 3 / 4
@@ -150,22 +158,25 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 		if now.Before(previous.CheckedAt.Add(checkAfter)) {
 			continue
 		}
-		intel, ok := s.Lookup(ip)
-		if !ok {
-			continue
-		}
-		for _, plat := range restricted {
-			if intel.Matches(plat.EgressFilter) && pool.MatchesPlatformLabels(plat, entry, subLookup) {
-				dueAt := previous.CheckedAt.Add(checkAfter)
-				if previous.CheckedAt.IsZero() {
-					dueAt = now
-				}
-				candidates = append(candidates, candidate{entry, ip, dueAt})
-				break
+		for _, plat := range verificationPlatforms {
+			if !pool.MatchesPlatformLabels(plat, entry, subLookup) {
+				continue
 			}
+			if plat.EgressFilter.Active() {
+				intel, ok := s.Lookup(ip)
+				if !ok || !intel.Matches(plat.EgressFilter) {
+					continue
+				}
+			}
+			dueAt := previous.CheckedAt.Add(checkAfter)
+			candidates = append(candidates, candidate{entry, ip, dueAt, entry.LastEgressUpdate.Load()})
+			break
 		}
 	}
 	sort.SliceStable(candidates, func(left, right int) bool {
+		if candidates[left].dueAt.Equal(candidates[right].dueAt) {
+			return candidates[left].lastSample < candidates[right].lastSample
+		}
 		return candidates[left].dueAt.Before(candidates[right].dueAt)
 	})
 	if len(candidates) > 0 {
@@ -181,23 +192,41 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 					if ctx.Err() != nil {
 						return
 					}
+					outbound := item.entry.Outbound.Load()
 					observed, err := observe(ctx, item.entry)
-					if err == nil && observed.Unmap() == item.ip {
+					if err == nil && observed.Unmap() == item.ip && item.entry.Outbound.Load() == outbound {
 						observed, err = observe(ctx, item.entry)
 					}
-					if ctx.Err() == nil {
-						stable := err == nil && observed.Unmap() == item.ip
-						item.entry.RecordEgressVerification(item.ip, time.Now(), stable)
-						if err == nil && !stable && resample != nil {
+					current, ok := pool.GetEntry(item.entry.Hash)
+					checkedAt := time.Now()
+					stable, result := false, "stable"
+					switch {
+					case ctx.Err() != nil:
+						result = "canceled"
+					case !ok || current != item.entry || outbound == nil || item.entry.Outbound.Load() != outbound || item.entry.GetEgressIP() != item.ip:
+						result = "source_changed"
+					default:
+						stable = err == nil && observed.Unmap() == item.ip
+						if err != nil {
+							result = "probe_error"
+						} else if !stable {
+							result = "ip_mismatch"
+						}
+						applied := item.entry.RecordEgressVerificationForOutbound(item.ip, checkedAt, stable, outbound)
+						if !applied {
+							stable, result = false, "source_changed"
+						} else if err == nil && !stable && resample != nil {
 							resample(item.entry.Hash)
 						}
 					}
+					digest := sha256.Sum256([]byte(item.entry.Hash.Hex()))
+					log.Printf("[egress_verify] node=%x stable=%t result=%s checked=%s", digest[:6], stable, result, checkedAt.UTC().Format(time.RFC3339Nano))
 				}
 			})
 		}
 		workers.Wait()
 	}
-	for _, plat := range restricted {
+	for _, plat := range verificationPlatforms {
 		pool.RebuildPlatform(plat)
 	}
 }

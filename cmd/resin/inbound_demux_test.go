@@ -4,16 +4,24 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Resinat/Resin/internal/config"
+	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/outbound"
+	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/proxy"
+	"github.com/Resinat/Resin/internal/routing"
+	"github.com/Resinat/Resin/internal/subscription"
+	"github.com/Resinat/Resin/internal/testutil"
 )
 
 type stubSocksHandler struct {
@@ -928,5 +936,97 @@ func TestInboundDemuxTwoSOCKSSlots(t *testing.T) {
 	defer replacement.Close()
 	if _, err := io.ReadFull(replacement, make([]byte, 1)); err != nil {
 		t.Fatalf("replacement refused: %v", err)
+	}
+}
+
+func TestInboundDemuxShutdownDrainsCONNECT(t *testing.T) {
+	subs, pool := newBootstrapTestRuntime(config.NewDefaultRuntimeConfig())
+	p := platform.NewPlatform("plat-id", "plat", nil, nil)
+	p.StickyTTLNs = int64(time.Hour)
+	pool.RegisterPlatform(p)
+	s := subscription.NewSubscription("sub-1", "sub-1", "", true, false)
+	subs.Register(s)
+	raw := []byte("{\"type\":\"stub\",\"server\":\"127.0.0.1\",\"server_port\":1}")
+	h := node.HashFromRawOptions(raw)
+	s.ManagedNodes().StoreNode(h, subscription.ManagedNode{Tags: []string{"tag"}})
+	pool.AddNodeFromSub(h, raw, s.ID)
+	cache := outbound.NewCachedBuilder(&testutil.StubOutboundBuilder{}, outbound.CacheConfig{})
+	mgr := outbound.NewOutboundManager(pool, cache)
+	mgr.EnsureNodeOutbound(h)
+	e, ok := pool.GetEntry(h)
+	if !ok {
+		t.Fatal("node missing")
+	}
+	e.SetEgressIP(netip.MustParseAddr("203.0.113.2"))
+	e.LatencyTable.Update("example.com", time.Millisecond, time.Hour)
+	pool.RecordResult(h, true)
+	pool.NotifyNodeDirty(h)
+	if !p.View().Contains(h) {
+		t.Fatal("not routable")
+	}
+	r := routing.NewRouter(routing.RouterConfig{Pool: pool, Authorities: func() []string { return []string{"example.com"} }, P2CWindow: func() time.Duration { return time.Hour }})
+	fp := proxy.NewForwardProxy(proxy.ForwardProxyConfig{FixedPlatformName: "plat", Router: r, Pool: pool, ConnectIdleTimeout: 5 * time.Second})
+	d := newInboundDemuxServer(&http.Server{Handler: fp}, nil)
+	up, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	go func() {
+		u, err := up.Accept()
+		if err == nil {
+			defer u.Close()
+			_, _ = io.Copy(u, u)
+		}
+	}()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go d.Serve(ln)
+	c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err = fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", up.Addr(), up.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("CONNECT failed: %v status %v", err, resp)
+	}
+	roundTrip := func() bool {
+		_, e := io.WriteString(c, "a")
+		if e != nil {
+			return false
+		}
+		b, e := br.ReadByte()
+		return e == nil && b == 'a'
+	}
+	if !roundTrip() {
+		t.Fatal("missing initial echo")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if err := d.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("shutdown should wait for hijacked tunnel: %v", err)
+	}
+	if _, active, _, _ := d.admissionStats(); active != 0 || cache.Snapshot().Refs != 0 {
+		t.Errorf("shutdown left active=%d refs=%d", active, cache.Snapshot().Refs)
+	}
+	mgr.CloseAll()
+	done := make(chan error, 1)
+	go func() { done <- cache.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cache still blocked after forced shutdown")
 	}
 }

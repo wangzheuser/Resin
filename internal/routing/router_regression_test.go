@@ -83,6 +83,19 @@ func (p *routerTestPool) RangePlatforms(fn func(*platform.Platform) bool) {
 	}
 }
 
+func (p *routerTestPool) MakeSubLookup() node.SubLookupFunc {
+	return func(_ string, _ node.Hash) (string, bool, []string, bool) { return "", true, nil, true }
+}
+
+func (p *routerTestPool) MatchesPlatformLabels(plat *platform.Platform, entry *node.NodeEntry, lookup node.SubLookupFunc) bool {
+	return plat.MatchesLabels(entry, lookup, nil)
+}
+
+func (p *routerTestPool) IsNodeDisabled(hash node.Hash) bool {
+	entry, ok := p.GetEntry(hash)
+	return !ok || entry.IsDisabledBySubscriptions(p.MakeSubLookup())
+}
+
 func (p *routerTestPool) rebuildPlatformView(plat *platform.Platform) {
 	p.mu.RLock()
 	snapshot := make(map[node.Hash]*node.NodeEntry, len(p.entries))
@@ -99,7 +112,7 @@ func (p *routerTestPool) rebuildPlatformView(plat *platform.Platform) {
 				}
 			}
 		},
-		func(_ string, _ node.Hash) (string, bool, []string, bool) { return "", true, nil, true },
+		p.MakeSubLookup(),
 		func(_ netip.Addr) string { return "" },
 	)
 }

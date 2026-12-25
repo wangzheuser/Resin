@@ -14,6 +14,7 @@ import (
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
 	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/sagernet/sing-box/adapter"
 )
 
 var (
@@ -33,6 +34,7 @@ type Router struct {
 	pool            PoolAccessor
 	states          *xsync.Map[string, *PlatformRoutingState]
 	targetEgress    *targetEgressCircuitTracker
+	dialShadow      *dialShadowTracker
 	authorities     func() []string
 	p2cWindow       func() time.Duration
 	onLeaseEvent    LeaseEventFunc
@@ -69,6 +71,7 @@ func NewRouter(cfg RouterConfig) *Router {
 		pool:            cfg.Pool,
 		states:          xsync.NewMap[string, *PlatformRoutingState](),
 		targetEgress:    newTargetEgressCircuitTracker(time.Now, targetEgressMaxEntries),
+		dialShadow:      newDialShadowTracker(time.Now, targetEgressMaxEntries),
 		authorities:     cfg.Authorities,
 		p2cWindow:       cfg.P2CWindow,
 		onLeaseEvent:    cfg.OnLeaseEvent,
@@ -78,13 +81,25 @@ func NewRouter(cfg RouterConfig) *Router {
 }
 
 type RouteResult struct {
-	PlatformID   string
-	PlatformName string
-	NodeHash     node.Hash
-	EgressIP     netip.Addr
-	NodeTag      string // display tag: "<Subscription>/<Tag>" (DESIGN.md §601)
-	LeaseCreated bool
+	PlatformID        string
+	PlatformName      string
+	NodeHash          node.Hash
+	EgressIP          netip.Addr
+	NodeTag           string // display tag: "<Subscription>/<Tag>" (DESIGN.md §601)
+	LeaseCreated      bool
+	SelectionLoad     int64
+	SelectionMeasured bool
+	SelectionFallback string
+	entry             *node.NodeEntry
+	outbound          *adapter.Outbound
+	leaseCreatedAtNs  int64
 }
+
+// SelectedEntry is the node instance captured when this route was selected.
+func (r RouteResult) SelectedEntry() *node.NodeEntry { return r.entry }
+
+// SelectedOutbound is the owner admitted with the route, not a later node lookup.
+func (r RouteResult) SelectedOutbound() *adapter.Outbound { return r.outbound }
 
 const livePickAttempts = 2 // first pick + one retry
 
@@ -153,9 +168,7 @@ func (r *Router) routePlatform(plat *platform.Platform, account, target string, 
 		return RouteResult{}, err
 	}
 	if !r.validEgressRoute(plat, result) {
-		if result.LeaseCreated {
-			r.DeleteLeaseIfMatch(plat.ID, account, result.NodeHash, result.EgressIP)
-		}
+		r.DiscardRouteLease(withPlatformContext(plat, result), account, target, opts.excluded)
 		return RouteResult{}, ErrNoAvailableNodes
 	}
 	if hasFailedEgress && result.EgressIP != failedEgress {
@@ -211,12 +224,15 @@ func (r *Router) RequiresClassifiedEgress(name string) bool {
 }
 
 func (r *Router) validEgressRoute(plat *platform.Platform, route RouteResult) bool {
-	if !plat.EgressFilter.Active() && !plat.AllocationPolicy.ByIP() {
-		return true
-	}
 	entry, ok := r.pool.GetEntry(route.NodeHash)
-	return ok && entry.IsHealthy() && entry.GetEgressIP() == route.EgressIP && plat.View().Contains(route.NodeHash) &&
-		plat.AllowsEgress(entry, route.EgressIP)
+	return ok && entry == route.entry && route.outbound != nil && entry.Outbound.Load() == route.outbound &&
+		entry.IsHealthy() && entry.GetEgressIP() == route.EgressIP && plat.View().Contains(route.NodeHash) &&
+		plat.AllowsEgress(entry, route.EgressIP) && entry.Outbound.Load() == route.outbound && entry.GetEgressIP() == route.EgressIP
+}
+
+func (r *Router) IsRouteUsable(route RouteResult) bool {
+	plat, ok := r.pool.GetPlatform(route.PlatformID)
+	return ok && r.validEgressRoute(plat, route)
 }
 
 func (r *Router) ensurePlatformState(platformID string) *PlatformRoutingState {
@@ -242,7 +258,9 @@ func (r *Router) allocate(plat *platform.Platform, state *PlatformRoutingState, 
 	if skipped && errors.Is(err, ErrNoAvailableNodes) {
 		// Soft preference only. Retry once with every hard exclusion intact.
 		opts.skip = nil
-		return r.pick(plat, state, target, opts, sticky)
+		result, err = r.pick(plat, state, target, opts, sticky)
+		result.SelectionFallback = "soft_deferred"
+		return result, err
 	}
 	return result, err
 }
@@ -256,7 +274,7 @@ func (r *Router) pick(plat *platform.Platform, state *PlatformRoutingState, targ
 		return RouteResult{}, err
 	}
 	ip := entry.GetEgressIP()
-	return RouteResult{NodeHash: h, EgressIP: ip, LeaseCreated: sticky}, nil
+	return RouteResult{NodeHash: h, EgressIP: ip, LeaseCreated: sticky, entry: entry, outbound: entry.Outbound.Load()}, nil
 }
 
 func (r *Router) routeSticky(
@@ -314,6 +332,10 @@ func (r *Router) decideStickyLease(
 	}
 
 	if loaded {
+		if r.pendingLeaseVerification(plat, current, targetDomain, now, opts) {
+			// Validation is process-local; keep the durable lease dormant, not usable.
+			return current, xsync.CancelOp, RouteResult{}, ErrNoAvailableNodes
+		}
 		if newLease, hitResult, ok := r.tryLeaseHit(
 			plat,
 			account,
@@ -345,6 +367,31 @@ func (r *Router) decideStickyLease(
 		invalidation,
 		opts,
 	)
+}
+
+func (r *Router) pendingLeaseVerification(plat *platform.Platform, lease Lease, target string, now time.Time, opts routeOptions) bool {
+	if (!plat.AllocationPolicy.ByIP() && !plat.EgressFilter.Active()) || !lease.EgressIP.IsValid() {
+		return false
+	}
+	if _, excluded := opts.excluded[lease.EgressIP]; excluded || r.targetEgress.isOpenDomain(plat.ID, lease.EgressIP, target) {
+		return false
+	}
+	entry, ok := r.pool.GetEntry(lease.NodeHash)
+	if !ok || !entry.IsHealthy() || entry.GetEgressIP() != lease.EgressIP {
+		return false
+	}
+	labels, ok := r.pool.(interface {
+		IsNodeDisabled(node.Hash) bool
+		MakeSubLookup() node.SubLookupFunc
+		MatchesPlatformLabels(*platform.Platform, *node.NodeEntry, node.SubLookupFunc) bool
+	})
+	// A dormant lease still needs subscription/label eligibility, independent of the verified view.
+	if !ok || labels.IsNodeDisabled(lease.NodeHash) || !labels.MatchesPlatformLabels(plat, entry, labels.MakeSubLookup()) {
+		return false
+	}
+	verification := entry.EgressVerification()
+	return verification.Outbound != entry.Outbound.Load() || verification.CheckedAt.IsZero() ||
+		(verification.IP == lease.EgressIP && verification.Stable && !now.Before(verification.CheckedAt.Add(platform.EgressVerificationTTL)))
 }
 
 func (r *Router) createOrAbortStickyLease(
@@ -423,9 +470,12 @@ func (r *Router) tryLeaseHit(
 		EgressIP:   current.EgressIP,
 	})
 	return newLease, RouteResult{
-		NodeHash:     current.NodeHash,
-		EgressIP:     current.EgressIP,
-		LeaseCreated: false,
+		NodeHash:         current.NodeHash,
+		EgressIP:         current.EgressIP,
+		LeaseCreated:     false,
+		entry:            entry,
+		outbound:         entry.Outbound.Load(),
+		leaseCreatedAtNs: current.CreatedAtNs,
 	}, true
 }
 
@@ -436,7 +486,7 @@ func (r *Router) tryLeaseSameIPRotation(
 	targetDomain string,
 	nowNs int64,
 ) (Lease, RouteResult, bool) {
-	bestHash, ok := chooseSameIPRotationCandidate(
+	bestHash, entry, ok := chooseSameIPRotationCandidate(
 		plat,
 		r.pool,
 		current.EgressIP,
@@ -459,9 +509,12 @@ func (r *Router) tryLeaseSameIPRotation(
 		EgressIP:   current.EgressIP,
 	})
 	return newLease, RouteResult{
-		NodeHash:     bestHash,
-		EgressIP:     current.EgressIP,
-		LeaseCreated: false,
+		NodeHash:         bestHash,
+		EgressIP:         current.EgressIP,
+		LeaseCreated:     false,
+		entry:            entry,
+		outbound:         entry.Outbound.Load(),
+		leaseCreatedAtNs: current.CreatedAtNs,
 	}, true
 }
 
@@ -492,6 +545,7 @@ func (r *Router) createLease(
 		ExpiryNs:       now.Add(time.Duration(ttl)).UnixNano(),
 		LastAccessedNs: nowNs,
 	}
+	result.leaseCreatedAtNs = lease.CreatedAtNs
 	return lease, result, nil
 }
 
@@ -586,10 +640,12 @@ func chooseSameIPRotationCandidate(
 	targetDomain string,
 	authorities []string,
 	window time.Duration,
-) (node.Hash, bool) {
+) (node.Hash, *node.NodeEntry, bool) {
 	bestKnownHash := node.Zero
+	var bestKnownEntry *node.NodeEntry
 	bestKnownLatency := time.Duration(math.MaxInt64)
 	fallbackHash := node.Zero
+	var fallbackEntry *node.NodeEntry
 
 	visit := func(h node.Hash) bool {
 		entry, ok := pool.GetEntry(h)
@@ -598,12 +654,14 @@ func chooseSameIPRotationCandidate(
 		}
 		if fallbackHash == node.Zero {
 			fallbackHash = h
+			fallbackEntry = entry
 		}
 
 		latency, hasLatency := sameIPCandidateLatency(entry, targetDomain, authorities, window)
 		if hasLatency && latency < bestKnownLatency {
 			bestKnownLatency = latency
 			bestKnownHash = h
+			bestKnownEntry = entry
 		}
 		return true
 	}
@@ -616,12 +674,12 @@ func chooseSameIPRotationCandidate(
 	}
 
 	if bestKnownHash != node.Zero {
-		return bestKnownHash, true
+		return bestKnownHash, bestKnownEntry, true
 	}
 	if fallbackHash != node.Zero {
-		return fallbackHash, true
+		return fallbackHash, fallbackEntry, true
 	}
-	return node.Zero, false
+	return node.Zero, nil, false
 }
 
 func sameIPCandidateLatency(
@@ -802,6 +860,15 @@ func (r *Router) DeleteLeaseIfMatch(
 	nodeHash node.Hash,
 	egressIP netip.Addr,
 ) bool {
+	return r.deleteLeaseIfMatch(platformID, account, nodeHash, egressIP, 0, true, "", nil)
+}
+
+// DiscardRouteLease retracts a stale selection without treating its IP as a dial failure.
+func (r *Router) DiscardRouteLease(route RouteResult, account, target string, excluded map[netip.Addr]struct{}) bool {
+	return r.deleteLeaseIfMatch(route.PlatformID, account, route.NodeHash, route.EgressIP, route.leaseCreatedAtNs, false, netutil.ExtractDomain(target), excluded)
+}
+
+func (r *Router) deleteLeaseIfMatch(platformID, account string, nodeHash node.Hash, egressIP netip.Addr, createdAtNs int64, failed bool, target string, excluded map[netip.Addr]struct{}) bool {
 	state, ok := r.states.Load(platformID)
 	if !ok {
 		return false
@@ -809,8 +876,15 @@ func (r *Router) DeleteLeaseIfMatch(
 	var removed Lease
 	deleted := false
 	_, _ = state.Leases.leases.Compute(account, func(current Lease, loaded bool) (Lease, xsync.ComputeOp) {
-		if !loaded || current.NodeHash != nodeHash || current.EgressIP != egressIP {
+		if !loaded || current.NodeHash != nodeHash || current.EgressIP != egressIP || (!failed && current.CreatedAtNs != createdAtNs) {
 			return current, xsync.CancelOp
+		}
+		if !failed {
+			now := time.Now()
+			if plat, ok := r.pool.GetPlatform(platformID); ok && !current.IsExpired(now) &&
+				r.pendingLeaseVerification(plat, current, target, now, routeOptions{excluded: excluded}) {
+				return current, xsync.CancelOp
+			}
 		}
 		state.Leases.stats.Dec(current.EgressIP)
 		removed = current
@@ -818,7 +892,9 @@ func (r *Router) DeleteLeaseIfMatch(
 		return current, xsync.DeleteOp
 	})
 	if deleted {
-		r.targetEgress.markFailedLeaseEgress(platformID, account, removed.EgressIP)
+		if failed {
+			r.targetEgress.markFailedLeaseEgress(platformID, account, removed.EgressIP)
+		}
 		r.emitLeaseEvent(LeaseEvent{
 			Type:        LeaseRemove,
 			PlatformID:  platformID,

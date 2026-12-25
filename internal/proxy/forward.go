@@ -350,6 +350,7 @@ func canRetryForwardRequest(r *http.Request, trace *upstreamRequestTrace) bool {
 }
 
 func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
+	decisionID := dialDecisionID.Add(1)
 	platName, account, authErr := p.authenticate(r)
 	if authErr != nil {
 		writeProxyError(w, authErr)
@@ -428,13 +429,14 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			if attempt > 0 {
 				succeeded := true
 				p.router.RecordRouteFailover(&succeeded)
-				logRouteFailover("success", initialRoute, route, r.Host, "")
+				logRouteFailover("success", initialRoute, route, r.Host, "", decisionID)
 			}
 			break
 		}
 
+		err = requestFailure(r.Context(), err)
 		proxyErr := classifyUpstreamError(err)
-		if proxyErr == nil || errors.Is(r.Context().Err(), context.Canceled) {
+		if proxyErr == nil {
 			if attempt > 0 {
 				p.router.RecordFailoverCanceled()
 			}
@@ -444,7 +446,7 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			lifecycle.setNetOK(true)
 			return
 		}
-		if hasRoute {
+		if hasRoute && !localTransportFailure(err) {
 			recordPassiveResultAsync(p.health, route, false)
 			if status, ok := extractHTTPStatusCode(err); ok {
 				p.router.RecordHandshakeStatus(route, status)
@@ -464,7 +466,7 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		if attempt == 0 && hasRoute && r.Context().Err() == nil && canRetryForwardRequest(r, upstreamTrace) {
 			excludedEgressIPs[route.EgressIP] = struct{}{}
 			p.router.RecordRouteFailover(nil)
-			logRouteFailover("retry", initialRoute, routing.RouteResult{}, r.Host, summarizeUpstreamError(err).Kind)
+			logRouteFailover("retry", initialRoute, routing.RouteResult{}, r.Host, summarizeUpstreamError(err).Kind, decisionID)
 			use.Release()
 			next, nextErr := resolveRoutedOutboundExcluding(
 				p.router, p.pool, platName, account, r.Host, excludedEgressIPs,
@@ -481,12 +483,12 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			failed := false
 			p.router.RecordRouteFailover(&failed)
-			logRouteFailover("failed", initialRoute, routing.RouteResult{}, r.Host, "route_unavailable")
+			logRouteFailover("failed", initialRoute, routing.RouteResult{}, r.Host, "route_unavailable", decisionID)
 		}
 		if attempt > 0 {
 			failed := false
 			p.router.RecordRouteFailover(&failed)
-			logRouteFailover("failed", initialRoute, route, r.Host, summarizeUpstreamError(err).Kind)
+			logRouteFailover("failed", initialRoute, route, r.Host, summarizeUpstreamError(err).Kind, decisionID)
 		}
 		lifecycle.setProxyError(proxyErr)
 		lifecycle.setUpstreamError("forward_roundtrip", err)
@@ -636,6 +638,7 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 	lifecycle.finished.ConnectTimings[PhaseWrite200].add(time.Since(writeStart))
 	lifecycle.setHTTPStatus(http.StatusOK)
 	relay := pumpPreparedTunnel(clientConn, clientBuf.Reader, prepare.session, tunnelPumpOptions{
+		stop:                        r.Context().Done(),
 		requireBidirectionalTraffic: true,
 		idleTimeout:                 p.tunnelOpts.idleTimeout,
 		maxLifetime:                 p.tunnelOpts.maxLifetime,

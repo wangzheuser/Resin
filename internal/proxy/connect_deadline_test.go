@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -13,18 +14,85 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-func TestPrepareConnectTunnelHasDialDeadline(t *testing.T) {
+func TestPrepareConnectTunnelSetupCancellation(t *testing.T) {
 	env := newProxyE2EEnv(t)
 	hash := node.HashFromRawOptions(json.RawMessage(`{"type":"stub","server":"127.0.0.1","server_port":1}`))
 	entry, _ := env.pool.GetEntry(hash)
 	var ob adapter.Outbound = &mockOutbound{dialFunc: func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
-		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 16*time.Second {
-			t.Error("CONNECT dial has no bounded deadline")
-		}
-		return nil, errors.New("test dial failed")
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}}
 	entry.Outbound.Store(&ob)
-	prepareConnectTunnel(context.Background(), tunnelDeps{router: env.router, pool: env.pool}, "plat", "acct", "example.com:443")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	result := prepareConnectTunnel(ctx, tunnelDeps{router: env.router, pool: env.pool}, "plat", "acct", "example.com:443")
+	if result.session != nil || !errors.Is(result.upstreamErr, context.DeadlineExceeded) || time.Since(start) > 250*time.Millisecond {
+		t.Fatalf("CONNECT setup did not honor caller deadline: %v", result.upstreamErr)
+	}
+}
+
+func TestLateDialCannotChangeFinishedTimings(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	hash := node.HashFromRawOptions(json.RawMessage(`{"type":"stub","server":"127.0.0.1","server_port":1}`))
+	entry, _ := env.pool.GetEntry(hash)
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	var ob adapter.Outbound = &mockOutbound{dialFunc: func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		time.Sleep(150 * time.Millisecond)
+		return conn, nil
+	}}
+	entry.Outbound.Store(&ob)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	timings := new(ConnectTimings)
+	started := time.Now()
+	result := prepareConnectTunnel(ctx, tunnelDeps{router: env.router, pool: env.pool, timings: timings}, "plat", "acct", "example.com:443")
+	if result.session != nil || !errors.Is(result.upstreamErr, context.DeadlineExceeded) || time.Since(started) >= 100*time.Millisecond {
+		t.Fatal("uncooperative dial ignored the setup deadline")
+	}
+	snapshot := *timings
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("late connection leaked: %v", err)
+	}
+	if *timings != snapshot || !timings[PhaseDialFirst].Observed {
+		t.Fatal("late handshake changed finished request timings")
+	}
+}
+
+func TestUncooperativeDialStillLeavesFailoverBudget(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	hash := node.HashFromRawOptions(json.RawMessage(`{"type":"stub","server":"127.0.0.1","server_port":1}`))
+	entry, _ := env.pool.GetEntry(hash)
+	late, latePeer := net.Pipe()
+	defer latePeer.Close()
+	var bad adapter.Outbound = &mockOutbound{dialFunc: func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		time.Sleep(10 * time.Second)
+		return late, nil
+	}}
+	entry.Outbound.Store(&bad)
+	fast, fastPeer := net.Pipe()
+	defer fastPeer.Close()
+	second, _ := addFailoverNode(t, env, `{"type":"stub","server":"127.0.0.2","server_port":2}`, "203.0.113.11",
+		func(context.Context, string, M.Socksaddr) (net.Conn, error) { return fast, nil })
+	installStickyLease(t, env.router, "hard-budget", hash, entry.GetEgressIP())
+	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+	defer cancel()
+	started := time.Now()
+	result := prepareConnectTunnel(ctx, tunnelDeps{router: env.router, pool: env.pool}, "plat", "hard-budget", "example.com:443")
+	if result.session == nil || result.route.NodeHash != second || time.Since(started) >= 9*time.Second {
+		t.Fatalf("first uncancellable dial consumed the failover budget: %v", result.upstreamErr)
+	}
+	_ = result.session.upstreamConn.Close()
+	result.session.use.Release()
+	if stats := env.router.TargetEgressStats(); stats.FailoverAttempts != 1 || stats.FailoverSuccesses != 1 {
+		t.Fatalf("hard-budget failover counters: %+v", stats)
+	}
+	_ = latePeer.SetReadDeadline(time.Now().Add(4 * time.Second))
+	if _, err := latePeer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("late first dial connection leaked: %v", err)
+	}
 }
 
 type stalledEarlyConn struct{ net.Conn }

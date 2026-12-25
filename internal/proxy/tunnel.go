@@ -22,6 +22,8 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
+var dialDecisionID atomic.Uint64
+
 type tunnelDeps struct {
 	timings     *ConnectTimings
 	onRoute     func(routing.RouteResult)
@@ -33,9 +35,10 @@ type tunnelDeps struct {
 }
 
 type preparedTunnel struct {
-	use          *routing.RouteUse
-	upstreamConn net.Conn
-	recordResult func(bool, string, bool)
+	observeResult func(bool, bool)
+	use           *routing.RouteUse
+	upstreamConn  net.Conn
+	recordResult  func(bool, string, bool)
 }
 
 type tunnelPrepareResult struct {
@@ -59,6 +62,7 @@ type tunnelRelayResult struct {
 }
 
 type tunnelPumpOptions struct {
+	stop                        <-chan struct{}
 	requireBidirectionalTraffic bool
 	idleTimeout                 time.Duration
 	maxLifetime                 time.Duration
@@ -155,6 +159,7 @@ func prepareConnectTunnel(
 	account string,
 	target string,
 ) tunnelPrepareResult {
+	decisionID := dialDecisionID.Add(1)
 	ctx, cancel := netutil.ApplyDialDeadline(ctx)
 	defer cancel()
 	if deps.bypass != nil && deps.bypass.ShouldBypass(target) {
@@ -188,10 +193,11 @@ func prepareConnectTunnel(
 			deps.timings[PhaseRoute].add(time.Since(start))
 		}
 		if routeErr != nil {
+			logDialDecision(decisionID, attempt, routed.Route, "route", "route_unavailable", false, -1)
 			if attempt > 0 {
 				failed := false
 				deps.router.RecordRouteFailover(&failed)
-				logRouteFailover("failed", initialRoute, routing.RouteResult{}, target, "route_unavailable")
+				logRouteFailover("failed", initialRoute, routing.RouteResult{}, target, "route_unavailable", decisionID)
 				return tunnelPrepareResult{
 					route:         initialRoute,
 					proxyErr:      initialProxyErr,
@@ -205,6 +211,11 @@ func prepareConnectTunnel(
 			initialRoute = routed.Route
 		}
 
+		observation := deps.router.BeginDialShadow(routed.Route)
+		alternatives := -1
+		if decisionID%64 == 0 {
+			alternatives = deps.router.EligibleAlternatives(routed.Route, netutil.ExtractDomain(target), excludedEgressIPs)
+		}
 		if deps.onRoute != nil {
 			deps.onRoute(routed.Route)
 		}
@@ -218,23 +229,52 @@ func prepareConnectTunnel(
 			attemptCtx, attemptCancel = context.WithTimeout(ctx, connectAttemptBudget)
 		}
 		start = time.Now()
-		rawConn, err := routed.Outbound.DialContext(attemptCtx, "tcp", M.ParseSocksaddr(target))
-		if deps.timings != nil {
-			deps.timings[PhaseDialFirst+attempt].add(time.Since(start))
+		var setupState struct {
+			sync.Mutex
+			stage           string
+			since           time.Time
+			dial, handshake PhaseTiming
 		}
-		if err == nil {
-			if earlyConn, ok := common.Cast[N.EarlyConn](rawConn); ok && earlyConn.NeedHandshake() {
-				// Protocol handshakes may block in Write after DialContext has
-				// returned. Keep the setup deadline active through this phase.
-				stop := context.AfterFunc(attemptCtx, func() { _ = rawConn.Close() })
-				start = time.Now()
-				_, err = rawConn.Write(nil)
-				if deps.timings != nil {
-					deps.timings[PhaseHandshake].add(time.Since(start))
+		setupState.stage, setupState.since = "dial", start
+		outbound := routed.Outbound
+		rawConn, err := netutil.DialWithSetup(attemptCtx, func(lifetime context.Context) (net.Conn, error) {
+			conn, err := outbound.DialContext(lifetime, "tcp", M.ParseSocksaddr(target))
+			setupState.Lock()
+			setupState.dial.add(time.Since(start))
+			setupState.Unlock()
+			if err == nil {
+				err = lifetime.Err()
+			}
+			if err == nil {
+				if earlyConn, ok := common.Cast[N.EarlyConn](conn); ok && earlyConn.NeedHandshake() {
+					handshakeStart := time.Now()
+					setupState.Lock()
+					setupState.stage, setupState.since = "handshake", handshakeStart
+					setupState.Unlock()
+					// The lifetime context remains guarded by the setup budget until this returns.
+					err = netutil.CompleteEarlyHandshake(lifetime, conn)
+					setupState.Lock()
+					setupState.handshake.add(time.Since(handshakeStart))
+					setupState.Unlock()
 				}
-				if !stop() {
-					err = attemptCtx.Err()
-				}
+			}
+			return conn, err
+		})
+		// Late dial completion must not mutate an already emitted request event.
+		setupState.Lock()
+		stage, dialTiming, handshakeTiming := setupState.stage, setupState.dial, setupState.handshake
+		if stage == "dial" && !dialTiming.Observed {
+			dialTiming.add(time.Since(setupState.since))
+		} else if stage == "handshake" && !handshakeTiming.Observed {
+			handshakeTiming.add(time.Since(setupState.since))
+		}
+		setupState.Unlock()
+		if deps.timings != nil {
+			if dialTiming.Observed {
+				deps.timings[PhaseDialFirst+attempt].add(dialTiming.Elapsed)
+			}
+			if handshakeTiming.Observed {
+				deps.timings[PhaseHandshake].add(handshakeTiming.Elapsed)
 			}
 		}
 		if attemptCancel != nil {
@@ -245,6 +285,7 @@ func prepareConnectTunnel(
 			if rawConn != nil {
 				_ = rawConn.Close()
 			}
+			err = requestFailure(ctx, err)
 			proxyErr := classifyConnectError(err)
 			if proxyErr == nil {
 				if attempt > 0 {
@@ -253,20 +294,28 @@ func prepareConnectTunnel(
 				return tunnelPrepareResult{route: routed.Route, canceled: true}
 			}
 			detail := summarizeUpstreamError(err)
-			recordPassiveResultAsync(deps.health, routed.Route, false)
-			if status, ok := extractHTTPStatusCode(err); ok {
-				deps.router.RecordHandshakeStatus(routed.Route, status)
+			kind := detail.Kind
+			if localTransportFailure(err) {
+				kind = "local"
 			}
-			if shouldRecordTargetEgressFailure(detail) {
-				deps.router.RecordTargetEgressFailure(routed.Route, target, detail.Kind)
-			}
-			if account != "" {
-				deps.router.DeleteLeaseIfMatch(
-					routed.Route.PlatformID,
-					account,
-					routed.Route.NodeHash,
-					routed.Route.EgressIP,
-				)
+			observation.Finish(false, kind, false)
+			logDialDecision(decisionID, attempt, routed.Route, stage, kind, observation.Suspect, alternatives)
+			if !localTransportFailure(err) {
+				recordPassiveResultAsync(deps.health, routed.Route, false)
+				if status, ok := extractHTTPStatusCode(err); ok {
+					deps.router.RecordHandshakeStatus(routed.Route, status)
+				}
+				if shouldRecordTargetEgressFailure(detail) {
+					deps.router.RecordTargetEgressFailure(routed.Route, target, detail.Kind)
+				}
+				if account != "" {
+					deps.router.DeleteLeaseIfMatch(
+						routed.Route.PlatformID,
+						account,
+						routed.Route.NodeHash,
+						routed.Route.EgressIP,
+					)
+				}
 			}
 			// The per-attempt budget can be spent while the overall setup
 			// deadline remains available for one different route.
@@ -275,13 +324,13 @@ func prepareConnectTunnel(
 				initialUpstreamErr = err
 				excludedEgressIPs[routed.Route.EgressIP] = struct{}{}
 				deps.router.RecordRouteFailover(nil)
-				logRouteFailover("retry", initialRoute, routing.RouteResult{}, target, detail.Kind)
+				logRouteFailover("retry", initialRoute, routing.RouteResult{}, target, detail.Kind, decisionID)
 				continue
 			}
 			if attempt > 0 {
 				failed := false
 				deps.router.RecordRouteFailover(&failed)
-				logRouteFailover("failed", initialRoute, routed.Route, target, detail.Kind)
+				logRouteFailover("failed", initialRoute, routed.Route, target, detail.Kind, decisionID)
 			}
 			return tunnelPrepareResult{
 				route:         routed.Route,
@@ -293,9 +342,12 @@ func prepareConnectTunnel(
 		if attempt > 0 {
 			succeeded := true
 			deps.router.RecordRouteFailover(&succeeded)
-			logRouteFailover("success", initialRoute, routed.Route, target, "")
+			logRouteFailover("success", initialRoute, routed.Route, target, "", decisionID)
 		}
 
+		if decisionID%64 == 0 || observation.Suspect {
+			logDialDecision(decisionID, attempt, routed.Route, "prepared", "", observation.Suspect, alternatives)
+		}
 		recordResult := func(ok bool, failureKind string, targetFailure bool) {
 			recordPassiveResultAsync(deps.health, routed.Route, ok)
 			if ok {
@@ -334,6 +386,12 @@ func prepareConnectTunnel(
 		return tunnelPrepareResult{
 			route: routed.Route,
 			session: &preparedTunnel{
+				observeResult: func(ok, noReply bool) {
+					observation.Finish(ok, "", noReply)
+					if noReply && (decisionID%64 == 0 || observation.Suspect) {
+						logDialDecision(decisionID, attempt, routed.Route, "relay", "no_reply", observation.Suspect, alternatives)
+					}
+				},
 				upstreamConn: upstreamConn,
 				use:          routed.Use,
 				recordResult: recordResult,
@@ -347,6 +405,7 @@ func prepareDirectConnectTunnel(ctx context.Context, deps tunnelDeps, target str
 	var dialer net.Dialer
 	rawConn, err := dialer.DialContext(ctx, "tcp", target)
 	if err != nil {
+		err = requestFailure(ctx, err)
 		proxyErr := classifyConnectError(err)
 		if proxyErr == nil {
 			return tunnelPrepareResult{canceled: true}
@@ -371,10 +430,18 @@ func prepareDirectConnectTunnel(ctx context.Context, deps tunnelDeps, target str
 	}
 }
 
-func logRouteFailover(action string, initial, final routing.RouteResult, target, failureKind string) {
+func logDialDecision(id uint64, attempt int, route routing.RouteResult, stage, kind string, suspect bool, alternatives int) {
+	log.Printf("route_decision id=%d attempt=%d platform_hash=%s node_hash=%s egress_hash=%s lease_created=%t load_known=%t load=%d fallback=%q stage=%s failure_kind=%s suspect=%t eligible_alternatives=%d", id, attempt, hashText(route.PlatformID), hashText(route.NodeHash.Hex()), hashRouteEgress(route.EgressIP), route.LeaseCreated, route.SelectionMeasured, route.SelectionLoad, route.SelectionFallback, stage, kind, suspect, alternatives)
+}
+func hashText(s string) string { sum := sha256.Sum256([]byte(s)); return hex.EncodeToString(sum[:6]) }
+func logRouteFailover(action string, initial, final routing.RouteResult, target, failureKind string, ids ...uint64) {
+	var id uint64
+	if len(ids) > 0 {
+		id = ids[0]
+	}
 	log.Printf(
-		"route_failover action=%s initial_node_hash=%s initial_egress_hash=%s final_node_hash=%s final_egress_hash=%s target_domain=%s failure_kind=%s",
-		action,
+		"route_failover id=%d platform_hash=%s action=%s initial_node_hash=%s initial_egress_hash=%s final_node_hash=%s final_egress_hash=%s target_domain=%s failure_kind=%s",
+		id, hashText(initial.PlatformID), action,
 		initial.NodeHash.Hex(),
 		hashRouteEgress(initial.EgressIP),
 		final.NodeHash.Hex(),
@@ -458,6 +525,9 @@ func pumpPreparedTunnelReader(
 			select {
 			case <-watchdogDone:
 				return
+			case <-opts.stop:
+				closeBoth()
+				return
 			case <-timer.C:
 				current := time.Now()
 				left := opts.maxLifetime - current.Sub(now)
@@ -520,6 +590,10 @@ func pumpPreparedTunnelReader(
 		result.firstDownload.add(upstreamActivity.firstRead.Sub(now))
 	}
 	select {
+	case <-opts.stop:
+		result.netOK = false
+		result.clientFault = true
+		return result
 	case timeoutStage := <-timeoutCh:
 		result.netOK = false
 		result.proxyErr = ErrUpstreamRequestFailed
@@ -600,6 +674,9 @@ func (l *requestLifecycle) finishTunnel(session *preparedTunnel, relay tunnelRel
 		return
 	}
 	both := relay.ingressBytes > 0 && relay.egressBytes > 0
+	if session.observeResult != nil {
+		session.observeResult(relay.netOK && both, relay.egressBytes > 0 && relay.ingressBytes == 0)
+	}
 	switch relay.upstreamStage {
 	case "connect_idle_timeout", "connect_max_lifetime":
 		if both {

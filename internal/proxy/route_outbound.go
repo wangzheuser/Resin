@@ -23,22 +23,24 @@ func resolveRoutedOutboundExcluding(
 	target string,
 	excludedEgressIPs map[netip.Addr]struct{},
 ) (routedOutbound, *ProxyError) {
-	result, use, err := router.AcquireRoute(platformName, account, target, excludedEgressIPs)
-	if err != nil {
-		return routedOutbound{}, mapRouteError(err)
-	}
-
-	entry, ok := pool.GetEntry(result.NodeHash)
-	if !ok {
+	for range 2 {
+		result, use, err := router.AcquireRoute(platformName, account, target, excludedEgressIPs)
+		if err != nil {
+			return routedOutbound{}, mapRouteError(err)
+		}
+		entry := result.SelectedEntry()
+		if entry != nil {
+			obPtr := result.SelectedOutbound()
+			current, ok := pool.GetEntry(result.NodeHash)
+			if ok && current == entry && obPtr != nil && entry.Outbound.Load() == obPtr &&
+				entry.IsHealthy() && entry.GetEgressIP() == result.EgressIP && router.IsRouteUsable(result) && entry.Outbound.Load() == obPtr {
+				return routedOutbound{Route: result, Use: use, Outbound: *obPtr}, nil
+			}
+		}
 		use.Release()
-		return routedOutbound{}, ErrNoAvailableNodes
+		router.DiscardRouteLease(result, account, target, excludedEgressIPs)
 	}
-	obPtr := entry.Outbound.Load()
-	if obPtr == nil {
-		use.Release()
-		return routedOutbound{}, ErrNoAvailableNodes
-	}
-	return routedOutbound{Route: result, Use: use, Outbound: *obPtr}, nil
+	return routedOutbound{}, ErrNoAvailableNodes
 }
 
 func resolveRoutedOutbound(

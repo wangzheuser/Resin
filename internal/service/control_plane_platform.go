@@ -71,7 +71,7 @@ func (s *ControlPlaneService) withRoutableNodeCount(resp PlatformResponse) Platf
 		return resp
 	}
 	resp.RoutableNodeCount = plat.View().Size()
-	if plat.EgressFilter.Active() {
+	if plat.EgressFilter.Active() || plat.AllocationPolicy.ByIP() {
 		resp.RoutableNodeCount = 0
 		egresses := make(map[string]struct{})
 		plat.View().Range(func(hash node.Hash) bool {
@@ -85,6 +85,9 @@ func (s *ControlPlaneService) withRoutableNodeCount(resp PlatformResponse) Platf
 			return true
 		})
 		resp.RoutableEgressCount = len(egresses)
+		if !plat.EgressFilter.Active() {
+			return resp
+		}
 		lookup := s.Pool.MakeSubLookup()
 		exclusions := make(map[string]map[string]struct{})
 		now := time.Now().Unix()
@@ -778,7 +781,7 @@ func (s *ControlPlaneService) nodeEntryToSummary(h node.Hash, entry *node.NodeEn
 		}
 		verification := entry.EgressVerification()
 		switch {
-		case verification.IP != egressIP:
+		case verification.IP != egressIP || verification.Outbound != entry.Outbound.Load():
 			ns.EgressVerification = "pending"
 		case !verification.Stable:
 			ns.EgressVerification = "unverified"

@@ -1,6 +1,8 @@
 package node
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/netip"
 	"regexp"
 	"testing"
@@ -8,6 +10,51 @@ import (
 
 	"github.com/Resinat/Resin/internal/testutil"
 )
+
+func TestEgressVerificationForOutboundRejectsStaleOwner(t *testing.T) {
+	e := NewNodeEntry(Hash{}, nil, time.Now(), 0)
+	ip := netip.MustParseAddr("1.1.1.1")
+	e.SetEgressIP(ip)
+	first := testutil.NewNoopOutbound()
+	e.Outbound.Store(&first)
+	if !e.RecordEgressVerificationForOutbound(ip, time.Now(), true, &first) || e.EgressVerification().Outbound != &first {
+		t.Fatal("sample did not bind its owner")
+	}
+	second := testutil.NewNoopOutbound()
+	e.Outbound.Store(&second)
+	if e.RecordEgressVerificationForOutbound(ip, time.Now(), true, &first) {
+		t.Fatal("same-IP replacement accepted a stale owner sample")
+	}
+	e.RecordEgressVerification(ip, time.Now(), true)
+	current := e.EgressVerification()
+	if current.Outbound != &second || !current.Stable {
+		t.Fatal("legacy current-owner call failed")
+	}
+	if e.RecordEgressVerificationForOutbound(ip, time.Now(), false, &first) || e.EgressVerification() != current {
+		t.Fatal("old owner overwrote a newer owner's valid sample")
+	}
+	if e.RecordEgressVerificationForOutbound(netip.MustParseAddr("1.0.0.1"), time.Now(), true, &second) {
+		t.Fatal("wrong-IP sample was stored")
+	}
+	encoded, err := json.Marshal(current)
+	if err != nil || bytes.Contains(encoded, []byte("Outbound")) || bytes.Contains(encoded, []byte("outbound")) {
+		t.Fatal("verification serialized its owner")
+	}
+}
+
+func TestLegacyEgressVerificationWithoutOutboundRemainsCompatible(t *testing.T) {
+	e := NewNodeEntry(Hash{}, nil, time.Now(), 0)
+	ip := netip.MustParseAddr("1.1.1.1")
+	e.SetEgressIP(ip)
+	e.RecordEgressVerification(ip, time.Now(), true)
+	if v := e.EgressVerification(); !v.Stable || v.IP != ip || v.Outbound != nil {
+		t.Fatal("legacy nil-owner fixture changed behavior")
+	}
+	encoded, err := json.Marshal(e.EgressVerification())
+	if err != nil || bytes.Contains(encoded, []byte("Outbound")) {
+		t.Fatal("nil verification owner appeared in JSON")
+	}
+}
 
 func TestNodeEntry_SubscriptionIDs(t *testing.T) {
 	e := NewNodeEntry(Hash{}, nil, time.Now(), 0)

@@ -165,7 +165,9 @@ func (s *Socks5Inbound) ServeConnContext(baseCtx context.Context, conn net.Conn)
 		return
 	}
 
-	relay := pumpPreparedTunnel(conn, reader, prepare.session, s.tunnelOpts)
+	opts := s.tunnelOpts
+	opts.stop = baseCtx.Done()
+	relay := pumpPreparedTunnel(conn, reader, prepare.session, opts)
 	lifecycle.finishTunnel(prepare.session, relay)
 }
 

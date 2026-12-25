@@ -7,6 +7,7 @@ import (
 
 	"github.com/Resinat/Resin/internal/config"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/subscription"
 	"github.com/Resinat/Resin/internal/testutil"
 )
@@ -82,5 +83,38 @@ func TestNodePoolStatsAdapter_HealthyNodesRequiresOutbound(t *testing.T) {
 	noOutbound.LastEgressUpdate.Store(time.Now().Add(-90 * time.Second).UnixNano())
 	if due, expired, only, _ := adapter.EgressAgeStats(""); due != 1 || expired != 1 || only != 0 {
 		t.Fatalf("hot interval %d %d %d", due, expired, only)
+	}
+}
+
+func TestByIPRoutableStatsRejectStaleCachedView(t *testing.T) {
+	subs, pool := newBootstrapTestRuntime(config.NewDefaultRuntimeConfig())
+	sub := subscription.NewSubscription("sub", "test", "", true, false)
+	subs.Register(sub)
+	raw := []byte(`{"type":"by-ip-stats"}`)
+	hash := node.HashFromRawOptions(raw)
+	sub.ManagedNodes().StoreNode(hash, subscription.ManagedNode{})
+	pool.AddNodeFromSub(hash, raw, sub.ID)
+	entry, _ := pool.GetEntry(hash)
+	outbound := testutil.NewNoopOutbound()
+	entry.Outbound.Store(&outbound)
+	entry.SetEgressIP(netip.MustParseAddr("1.1.1.1"))
+	entry.LatencyTable.Update("example.com", time.Millisecond, time.Minute)
+	pool.RecordResult(hash, true)
+	entry.RecordEgressVerification(entry.GetEgressIP(), time.Now(), true)
+	plat := platform.NewPlatform("by-ip-stats", "ByIP stats", nil, nil)
+	plat.AllocationPolicy = platform.AllocationPolicyPreferUnusedIP
+	pool.BuildAndRegisterPlatform(plat)
+	adapter := &runtimeStatsAdapter{pool: pool}
+	entry.RecordEgressVerification(entry.GetEgressIP(), time.Now(), false)
+	if count, _ := adapter.RoutableNodeCount(plat.ID); count != 0 {
+		t.Fatal("pending cached ByIP view counted as eligible")
+	}
+	entry.RecordEgressVerification(entry.GetEgressIP(), time.Now(), true)
+	if count, _ := adapter.RoutableNodeCount(plat.ID); count != 1 {
+		t.Fatal("stable ByIP node disappeared from stats")
+	}
+	entry.RecordEgressVerification(entry.GetEgressIP(), time.Now().Add(-platform.EgressVerificationTTL), true)
+	if count, _ := adapter.RoutableNodeCount(plat.ID); count != 0 {
+		t.Fatal("expired cached ByIP view counted as eligible")
 	}
 }

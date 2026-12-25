@@ -833,3 +833,275 @@ func TestLeasedConnHalfCloseUnsupported(t *testing.T) {
 		t.Fatal("unsupported half-close should trigger the tunnel fallback")
 	}
 }
+
+func TestCachedBuilderStaleDescriptorRetirement(t *testing.T) {
+	unblock := make(chan struct{})
+	builder := &lazyTestBuilder{started: make(chan struct{}, 2), unblock: unblock}
+	cache := NewCachedBuilder(builder, CacheConfig{})
+	defer cache.Close()
+	options := testOptions("same-key")
+	winner, err := cache.Build(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loser, err := cache.Build(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		c, e := winner.DialContext(context.Background(), "tcp", M.Socksaddr{})
+		if c != nil {
+			c.Close()
+		}
+		result <- e
+	}()
+	select {
+	case <-builder.started:
+	case <-time.After(time.Second):
+		close(unblock)
+		t.Fatal("build did not start")
+	}
+	_ = loser.(io.Closer).Close()
+	close(unblock)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Errorf("closing unused duplicate failed winner's dial: err=%v builderClosed=%t", err, cache.Snapshot().Closed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("dial blocked")
+	}
+	if ob := builder.outboundAt(0); ob != nil {
+		ob.closePeers()
+	}
+}
+
+func TestCachedBuilderDuplicateOwnersKeepTCPUDPPins(t *testing.T) {
+	builder := &lazyTestBuilder{}
+	cache := NewCachedBuilder(builder, CacheConfig{IdleTimeout: time.Hour})
+	defer cache.Close()
+	raw := testOptions("owners-pinned")
+	first, err := cache.Build(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := cache.Build(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcp := dialLazyTest(t, first)
+	defer tcp.Close()
+	udp, err := second.ListenPacket(context.Background(), M.Socksaddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	out := builder.outboundAt(0)
+	defer out.closePeers()
+	_ = first.(io.Closer).Close()
+	if out.closed.Load() != 0 || cache.Snapshot().Size != 1 {
+		t.Fatal("first owner retired shared outbound")
+	}
+	_ = second.(io.Closer).Close()
+	if out.closed.Load() != 0 || cache.Snapshot().Size != 0 {
+		t.Fatal("last owner closed pinned outbound or left it reusable")
+	}
+	_ = tcp.Close()
+	if out.closed.Load() != 0 {
+		t.Fatal("UDP pin did not retain outbound")
+	}
+	_ = udp.Close()
+	if out.closed.Load() != 1 || cache.Snapshot().Refs != 0 {
+		t.Fatal("final pin did not close retired outbound")
+	}
+	_ = second.(io.Closer).Close()
+	cache.mu.Lock()
+	owners := len(cache.owners)
+	cache.mu.Unlock()
+	if owners != 0 {
+		t.Fatal("owners retained after duplicate Close")
+	}
+}
+
+func TestCachedBuilderOldDescriptorAfterEvictionKeepsReplacement(t *testing.T) {
+	builder := &lazyTestBuilder{}
+	cache := NewCachedBuilder(builder, CacheConfig{IdleTimeout: time.Hour})
+	defer cache.Close()
+	raw := testOptions("old-generation")
+	old, err := cache.Build(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := dialLazyTest(t, old)
+	_ = conn.Close()
+	first := builder.outboundAt(0)
+	defer first.closePeers()
+	cache.mu.Lock()
+	tasks := cache.enforceLimitsLocked(time.Now().Add(2 * time.Hour))
+	cache.mu.Unlock()
+	cache.closeTasks(tasks)
+	if first.closed.Load() != 1 || cache.Snapshot().Size != 0 {
+		t.Fatal("old entry did not evict")
+	}
+	current, err := cache.Build(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn = dialLazyTest(t, current)
+	_ = conn.Close()
+	replacement := builder.outboundAt(1)
+	defer replacement.closePeers()
+	_ = old.(io.Closer).Close()
+	if cache.Snapshot().Size != 1 || replacement.closed.Load() != 0 {
+		t.Fatal("old descriptor retired replacement")
+	}
+	conn = dialLazyTest(t, current)
+	_ = conn.Close()
+	if calls, _ := builder.counts(); calls != 2 {
+		t.Fatalf("unnecessary rebuild: %d", calls)
+	}
+	_ = current.(io.Closer).Close()
+	if replacement.closed.Load() != 1 || cache.Snapshot().Size != 0 {
+		t.Fatal("last owner did not retire replacement")
+	}
+}
+
+func TestCachedBuilderDuplicateCloseDuringQueuedBuild(t *testing.T) {
+	unblock := make(chan struct{})
+	var release sync.Once
+	defer release.Do(func() { close(unblock) })
+	builder := &lazyTestBuilder{started: make(chan struct{}, 2), unblock: unblock}
+	cache := NewCachedBuilder(builder, CacheConfig{MaxEntries: 4, BuildConcurrency: 1, IdleTimeout: time.Hour})
+	defer func() { release.Do(func() { close(unblock) }); _ = cache.Close() }()
+	blocker, err := cache.Build(testOptions("owner-blocker"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	go func() {
+		c, e := blocker.DialContext(context.Background(), "tcp", M.Socksaddr{})
+		if c != nil {
+			_ = c.Close()
+		}
+		results <- e
+	}()
+	select {
+	case <-builder.started:
+	case <-time.After(time.Second):
+		release.Do(func() { close(unblock) })
+		t.Fatal("blocker did not start")
+	}
+	winner, err := cache.Build(testOptions("owner-queued"))
+	if err != nil {
+		release.Do(func() { close(unblock) })
+		t.Fatal(err)
+	}
+	duplicate, err := cache.Build(testOptions("owner-queued"))
+	if err != nil {
+		release.Do(func() { close(unblock) })
+		t.Fatal(err)
+	}
+	go func() {
+		c, e := winner.DialContext(context.Background(), "tcp", M.Socksaddr{})
+		if c != nil {
+			_ = c.Close()
+		}
+		results <- e
+	}()
+	waitForLazyTest(t, func() bool { return cache.Snapshot().Queue == 1 })
+	_ = duplicate.(io.Closer).Close()
+	release.Do(func() { close(unblock) })
+	for range 2 {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("queued build blocked")
+		}
+	}
+	if calls, _ := builder.counts(); calls != 2 {
+		t.Fatalf("unexpected build count: %d", calls)
+	}
+	for i := range 2 {
+		builder.outboundAt(i).closePeers()
+	}
+	_ = blocker.(io.Closer).Close()
+	_ = winner.(io.Closer).Close()
+}
+
+func TestCachedBuilderRejectsDescriptorAfterClose(t *testing.T) {
+	cache := NewCachedBuilder(&lazyTestBuilder{}, CacheConfig{})
+	if err := cache.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if ob, err := cache.Build(testOptions("closed")); !errors.Is(err, ErrOutboundBuilderClosed) || ob != nil {
+		t.Fatalf("Build after Close: %v, %v", ob, err)
+	}
+}
+
+func TestCachedBuilderClosedOwnerDoesNotCancelSharedWaiter(t *testing.T) {
+	unblock := make(chan struct{})
+	var release sync.Once
+	builder := &lazyTestBuilder{started: make(chan struct{}, 1), unblock: unblock}
+	cache := NewCachedBuilder(builder, CacheConfig{IdleTimeout: time.Hour})
+	defer func() { release.Do(func() { close(unblock) }); _ = cache.Close() }()
+	raw := testOptions("shared-cancellation")
+	first, err := cache.Build(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := cache.Build(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstDone := make(chan error, 1)
+	secondDone := make(chan error, 1)
+	dial := func(ob adapter.Outbound, done chan<- error) {
+		c, e := ob.DialContext(context.Background(), "tcp", M.Socksaddr{})
+		if c != nil {
+			_ = c.Close()
+		}
+		done <- e
+	}
+	go dial(first, firstDone)
+	select {
+	case <-builder.started:
+	case <-time.After(time.Second):
+		t.Fatal("build did not start")
+	}
+	go dial(second, secondDone)
+	waitForLazyTest(t, func() bool { return cache.Snapshot().Waiters == 2 })
+	_ = first.(io.Closer).Close()
+	release.Do(func() { close(unblock) })
+	select {
+	case err := <-firstDone:
+		if !errors.Is(err, ErrOutboundBuilderClosed) {
+			t.Fatalf("closed owner: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("closed owner blocked")
+	}
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("live waiter: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("live waiter blocked")
+	}
+	if calls, _ := builder.counts(); calls != 1 {
+		t.Fatalf("shared build duplicated: %d", calls)
+	}
+	out := builder.outboundAt(0)
+	defer out.closePeers()
+	if out.closed.Load() != 0 {
+		t.Fatal("live waiter lost outbound")
+	}
+	_ = second.(io.Closer).Close()
+	if out.closed.Load() != 1 {
+		t.Fatal("last owner left outbound alive")
+	}
+}

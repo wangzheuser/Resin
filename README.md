@@ -211,6 +211,8 @@ The platform field `allocation_policy` defaults to `BALANCED`. It and `PREFER_LO
 
 Valid sticky leases take precedence. Anonymous requests do not create leases. Counters are local to each platform and instance. Restarts restore valid leases, not cursors or in-flight counts. New browser sessions also use these four policies. Before downgrading, revert platform and environment defaults to a supported policy.
 
+The four IP-based policies also require matching observations of the current node and outbound instance over fresh HTTP/1.1 and HTTP/2-capable connections, with verification no older than one hour. The existing background budget (eight nodes per minute, two workers) performs this check without IPQS classification; the three node-based policies are unchanged. After a restart, unverified or expired exits cannot receive new assignments. A valid lease still matching its node and IP remains dormant until verification completes, without extending its TTL. No eligible exit returns the existing unavailable error, never an unverified fallback. Verification does not guarantee that an upstream IP will remain fixed forever.
+
 ### Sticky proxy access formats
 
 #### Method 1: Forward proxy (HTTP Proxy / SOCKS5)

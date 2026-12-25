@@ -298,24 +298,21 @@ func newTopologyRuntime(
 	probeMgr = probe.NewProbeManager(probe.ProbeConfig{
 		Pool:        pool,
 		Concurrency: envCfg.ProbeConcurrency,
-		ContextFetcher: func(parent context.Context, hash node.Hash, url string) ([]byte, time.Duration, error) {
+		EntryContextFetcher: func(parent context.Context, entry *node.NodeEntry, url string) ([]byte, time.Duration, error) {
 			ctx, cancel := context.WithTimeout(parent, envCfg.ProbeTimeout)
 			defer cancel()
-			entry, ok := pool.GetEntry(hash)
-			if !ok {
-				return nil, 0, fmt.Errorf("node not found")
-			}
 			outboundPtr := entry.Outbound.Load()
 			if outboundPtr == nil {
 				return nil, 0, outbound.ErrOutboundNotReady
 			}
-			if probeTransportPool == nil {
+			// Egress identity must be sampled on a fresh connection, not an old pooled stream.
+			if probeTransportPool == nil || url == "https://cloudflare.com/cdn-cgi/trace" {
 				return netutil.HTTPGetViaOutbound(ctx, *outboundPtr, url, netutil.OutboundHTTPOptions{
 					RequireStatusOK: false,
 					OnConnLifecycle: onProbeConnLifecycle,
 				})
 			}
-			return netutil.HTTPGetViaTransport(ctx, probeTransportPool.Get(hash, *outboundPtr, nil), url, netutil.OutboundHTTPOptions{
+			return netutil.HTTPGetViaTransport(ctx, probeTransportPool.Get(entry.Hash, *outboundPtr, nil), url, netutil.OutboundHTTPOptions{
 				RequireStatusOK: false,
 			})
 		},
@@ -833,7 +830,7 @@ func (a *runtimeStatsAdapter) RoutableNodeCount(platformID string) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	if !plat.EgressFilter.Active() {
+	if !plat.EgressFilter.Active() && !plat.AllocationPolicy.ByIP() {
 		return plat.View().Size(), true
 	}
 	count := 0
@@ -1205,4 +1202,8 @@ func partitionBootstrapHashesByRelay(
 		relayed = append(relayed, hash)
 	}
 	return direct, relayed
+}
+
+func (a *runtimeStatsAdapter) DialShadowStats() routing.DialShadowStats {
+	return a.router.DialShadowStats()
 }

@@ -25,6 +25,7 @@ func benchmarkPool(n, unique int) *routerTestPool {
 		e.AddSubscriptionID("test")
 		e.Outbound.Store(&ob)
 		e.SetEgressIP(netip.AddrFrom4(ip))
+		e.RecordEgressVerification(e.GetEgressIP(), now, true)
 		e.LatencyTable.LoadEntry("example.com", node.DomainLatencyStats{Ewma: time.Millisecond, LastUpdated: now})
 		pool.addEntry(h, e)
 	}

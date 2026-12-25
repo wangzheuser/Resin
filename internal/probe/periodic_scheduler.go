@@ -124,6 +124,7 @@ type periodicNodeSchedule struct {
 	egress      *periodicProbeItem
 	latency     *periodicProbeItem
 	lastEgress  int64
+	lastSuccess int64
 	lastLatency int64
 	lastAuth    int64
 	circuitOpen bool
@@ -249,14 +250,16 @@ func (s *periodicProbeScheduler) moveLocked(item *periodicProbeItem, destination
 func (s *periodicProbeScheduler) updateNodeLocked(state *periodicNodeSchedule, now time.Time, force bool) {
 	entry := state.entry
 	lastEgress := entry.LastEgressUpdateAttempt.Load()
+	lastSuccess := entry.LastEgressUpdate.Load()
 	lastLatency := entry.LastLatencyProbeAttempt.Load()
 	lastAuth := entry.LastAuthorityLatencyProbeAttempt.Load()
 	circuitOpen := entry.IsCircuitOpen()
 	outbound := entry.Outbound.Load() != nil
-	changed := force || !state.loaded || lastEgress != state.lastEgress ||
+	changed := force || !state.loaded || lastEgress != state.lastEgress || lastSuccess != state.lastSuccess ||
 		lastLatency != state.lastLatency || lastAuth != state.lastAuth ||
 		circuitOpen != state.circuitOpen || outbound != state.outbound
 	state.lastEgress = lastEgress
+	state.lastSuccess = lastSuccess
 	state.lastLatency = lastLatency
 	state.lastAuth = lastAuth
 	state.circuitOpen = circuitOpen
@@ -272,19 +275,23 @@ func (s *periodicProbeScheduler) updateNodeLocked(state *periodicNodeSchedule, n
 	}
 
 	egressGroup := 0
-	egressInterval := s.config.egressInterval
+	deadline := egressDeadline(lastEgress, s.config.egressInterval)
 	state.egress.recoveryCredit = 0
 	if circuitOpen {
 		egressGroup = 1
-		egressInterval = circuitRecoveryInterval
+		deadline = egressDeadline(lastEgress, circuitRecoveryInterval)
 		// Bound the head start: stale nodes still overtake recently working peers.
-		if lastEgress > 0 && entry.LastEgressUpdate.Load() > 0 && now.Sub(time.Unix(0, entry.LastEgressUpdate.Load())) < 24*time.Hour {
+		if lastEgress > 0 && lastSuccess > 0 && now.Sub(time.Unix(0, lastSuccess)) < 24*time.Hour {
 			state.egress.recoveryCredit = int64(time.Hour)
 		}
-	} else if entry.GetEgressIP().IsValid() && entry.EgressFreshness(now, egressInterval) != "fresh" {
-		egressInterval = min(egressInterval, 15*time.Minute)
+	} else if lastEgress > lastSuccess && entry.GetEgressIP().IsValid() {
+		// A failed early refresh must not extend the lifetime of the last good sample.
+		deadline = egressDeadline(lastEgress, min(s.config.egressInterval, 15*time.Minute))
+		if due := egressDeadline(lastSuccess, s.config.egressInterval); due.After(deadline) {
+			deadline = due
+		}
 	}
-	s.moveLocked(state.egress, s.egressScheduled[egressGroup], egressDeadline(lastEgress, egressInterval), lastEgress)
+	s.moveLocked(state.egress, s.egressScheduled[egressGroup], deadline, lastEgress)
 
 	if circuitOpen {
 		s.moveLocked(state.latency, nil, time.Time{}, lastLatency)

@@ -503,6 +503,16 @@ func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
 
 		response["tunnel_outcomes"] = mgr.TunnelOutcomes()
 		response["connect_phases"] = mgr.ConnectPhaseStats()
+		if p, ok := mgr.LiveStats().(interface {
+			DialShadowStats() routing.DialShadowStats
+		}); ok {
+			v := p.DialShadowStats()
+			response["dial_shadow_attempts"] = v.Attempts
+			response["dial_shadow_suspect"] = v.Suspect
+			response["dial_shadow_suspect_ok"] = v.SuspectOK
+			response["dial_shadow_suspect_failure"] = v.SuspectFailure
+			response["dial_shadow_suspect_no_reply"] = v.SuspectNoReply
+		}
 		if targetStats, ok := mgr.LiveStats().(interface {
 			TargetEgressCircuitStats() routing.TargetEgressStats
 		}); ok {

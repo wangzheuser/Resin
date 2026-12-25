@@ -501,3 +501,23 @@ func TestUpdateNodeEgressIP_LocStateMachine(t *testing.T) {
 		t.Fatalf("egress IP should update on ip change: got %v, want %v", got, ip2)
 	}
 }
+
+func TestRecordResultConcurrentSuccessAndThresholdFailure(t *testing.T) {
+	p, subs := newHealthTestPool(3)
+	h := addTestNode(p, subs.Lookup("s1"), "threshold")
+	e, _ := p.GetEntry(h)
+	// From two failures either serialization of one success and one failure ends closed.
+	var wg sync.WaitGroup
+	for range 4096 {
+		e.FailureCount.Store(2)
+		e.CircuitOpenSince.Store(0)
+		start := make(chan struct{})
+		wg.Go(func() { <-start; p.RecordResult(h, false) })
+		wg.Go(func() { <-start; p.RecordResult(h, true) })
+		close(start)
+		wg.Wait()
+		if e.IsCircuitOpen() || e.FailureCount.Load() > 1 {
+			t.Fatalf("failures=%d open=%t", e.FailureCount.Load(), e.IsCircuitOpen())
+		}
+	}
+}

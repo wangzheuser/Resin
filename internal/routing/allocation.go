@@ -207,8 +207,10 @@ func (r *Router) allocateIP(plat *platform.Platform, s *IPLoadStats, target stri
 			}
 			return RouteResult{}, ErrNoAvailableNodes
 		}
+		fallback := ""
 		ip, entry := a.IP, p.node(a.IP)
 		if entry == nil {
+			fallback = "filtered"
 			ip, entry, version = p.fallback(s, last)
 			if entry == nil {
 				return RouteResult{}, ErrNoAvailableNodes
@@ -257,6 +259,7 @@ func (r *Router) allocateIP(plat *platform.Platform, s *IPLoadStats, target stri
 			}
 			sticky = false
 		}
+		load := s.load(ip)
 		if sticky {
 			s.leaseDelta(ip, 1)
 		}
@@ -273,6 +276,6 @@ func (r *Router) allocateIP(plat *platform.Platform, s *IPLoadStats, target stri
 			s.revision++
 		}
 		s.mu.Unlock()
-		return RouteResult{NodeHash: h, EgressIP: ip, LeaseCreated: sticky}, nil
+		return RouteResult{NodeHash: h, EgressIP: ip, LeaseCreated: sticky, SelectionLoad: load, SelectionMeasured: true, SelectionFallback: fallback, entry: entry, outbound: entry.Outbound.Load()}, nil
 	}
 }

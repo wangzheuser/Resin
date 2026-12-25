@@ -1,11 +1,14 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -385,5 +388,26 @@ func TestPostCommitFailureInvalidatesLeaseWithoutReplay(t *testing.T) {
 	}
 	if next.NodeHash != secondHash || next.EgressIP != secondEntry.GetEgressIP() {
 		t.Fatalf("next route reused failed egress: %+v", next)
+	}
+}
+
+func TestDialDecisionLogRedaction(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	route := routing.RouteResult{PlatformID: "private-platform", EgressIP: netip.MustParseAddr("203.0.113.8"), LeaseCreated: true, SelectionLoad: 5}
+	logDialDecision(44, 1, route, "dial", "timeout", true, 2)
+	logRouteFailover("retry", route, routing.RouteResult{}, "example.org:443", "timeout", 44)
+	out := buf.String()
+	for _, secret := range []string{"private-platform", "203.0.113.8"} {
+		if strings.Contains(out, secret) {
+			t.Fatal("raw identity in logs")
+		}
+	}
+	for _, key := range []string{"id=44", "attempt=1", "load=5", "eligible_alternatives=2", "lease_created=true", "platform_hash="} {
+		if !strings.Contains(out, key) {
+			t.Fatalf("missing %s", key)
+		}
 	}
 }

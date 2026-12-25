@@ -216,6 +216,12 @@ func (t *targetEgressCircuitTracker) recordFailure(platformID string, egressIP n
 	if now.Before(state.openUntil) {
 		return false
 	}
+	// Start the next failure window before a route lookup can expire it.
+	if !state.openUntil.IsZero() {
+		state.openUntil = time.Time{}
+		state.failureCount = 0
+		state.windowStart = time.Time{}
+	}
 	state.lastAccess = now
 	if state.windowStart.IsZero() || now.Sub(state.windowStart) > targetEgressFailureWindow {
 		state.windowStart = now

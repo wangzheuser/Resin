@@ -456,6 +456,7 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 		Transport: transport,
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
+			err = requestFailure(req.Context(), err)
 			proxyErr := classifyUpstreamError(err)
 			if proxyErr == nil {
 				// context.Canceled — no health recording, silently close.
@@ -468,7 +469,7 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			lifecycle.setUpstreamError("reverse_roundtrip", err)
 			lifecycle.setNetOK(false)
 			lifecycle.setHTTPStatus(proxyErr.HTTPCode)
-			if hasRoute {
+			if hasRoute && !localTransportFailure(err) {
 				recordPassiveResultAsync(p.health, route, false)
 				if status, ok := extractHTTPStatusCode(err); ok {
 					p.router.RecordHandshakeStatus(route, status)

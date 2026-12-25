@@ -2,6 +2,7 @@ package routing
 
 import (
 	"bytes"
+	"fmt"
 	"log"
 	"net/netip"
 	"strings"
@@ -237,5 +238,84 @@ func TestCircuitInflightFeedbackDoesNotMoveDeadline(t *testing.T) {
 	now = now.Add(time.Minute)
 	if tr.isOpenDomain("p", ip, "example.org") {
 		t.Fatal("extended cooldown")
+	}
+}
+
+func TestTargetEgressFirstFailureAfterExpiry(t *testing.T) {
+	now := time.Unix(99, 0)
+	tr := newTargetEgressCircuitTracker(func() time.Time { return now }, 8)
+	ip := netip.MustParseAddr("192.0.2.1")
+	fail := func() bool { return tr.recordFailure("p", ip, "example.org", "timeout") }
+	if fail() || !fail() {
+		t.Fatal("setup")
+	}
+	now = now.Add(targetEgressOpenDuration + time.Second)
+	if fail() {
+		t.Fatal("first failure opened unexpectedly")
+	}
+	now = now.Add(time.Second)
+	if tr.isOpenDomain("p", ip, "example.org") {
+		t.Fatal("circuit was expected expired")
+	}
+	now = now.Add(time.Second)
+	if !fail() {
+		t.Error("query erased a valid failure recorded after expiry; did not open after 2 failures in 2s")
+	}
+}
+
+func TestTargetEgressExpiryFeedbackOrdering(t *testing.T) {
+	for _, offset := range []time.Duration{0, time.Nanosecond} {
+		for _, query := range []string{"before", "after", "none"} {
+			t.Run(fmt.Sprintf("%s/%s", offset, query), func(t *testing.T) {
+				now := time.Unix(1000, 0)
+				tr := newTargetEgressCircuitTracker(func() time.Time { return now }, 8)
+				ip := netip.MustParseAddr("192.0.2.1")
+				key := targetEgressKey("p", ip, "example.org")
+				fail := func() bool { return tr.recordFailure("p", ip, "example.org", "timeout") }
+				if fail() || !fail() {
+					t.Fatal("expected initial open")
+				}
+				previous := tr.entries[key]
+				now = previous.openUntil.Add(offset)
+				if query == "before" && tr.isOpenDomain("p", ip, "example.org") {
+					t.Fatal("expired circuit remained open")
+				}
+				if fail() {
+					t.Fatal("first failure after expiry opened circuit")
+				}
+				current := tr.entries[key]
+				if !current.openUntil.IsZero() || current.failureCount != 1 || !current.windowStart.Equal(now) {
+					t.Fatalf("first failure did not start a fresh window: %+v", current)
+				}
+				if current.preferOthersUntil != previous.preferOthersUntil || current.repeatDelay != previous.repeatDelay {
+					t.Fatal("expiry discarded soft preference history")
+				}
+				if query == "after" && tr.isOpenDomain("p", ip, "example.org") {
+					t.Fatal("first failure unexpectedly open")
+				}
+				now = now.Add(time.Second)
+				if !fail() {
+					t.Fatal("second failure did not open new circuit")
+				}
+				current = tr.entries[key]
+				if current.openUntil != now.Add(targetEgressOpenDuration) || current.repeatDelay != targetEgressOpenDuration {
+					t.Fatal("repeat open lost cooldown or backoff")
+				}
+				openedUntil := current.openUntil
+				now = now.Add(time.Second)
+				if fail() {
+					t.Fatal("inflight failure reopened circuit")
+				}
+				tr.recordSuccess("p", ip, "example.org")
+				if tr.entries[key].openUntil != openedUntil {
+					t.Fatal("inflight feedback changed cooldown")
+				}
+				now = openedUntil
+				tr.recordSuccess("p", ip, "example.org")
+				if _, ok := tr.entries[key]; ok {
+					t.Fatal("success at expiry did not clear history")
+				}
+			})
+		}
 	}
 }

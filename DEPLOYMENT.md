@@ -167,3 +167,34 @@ docker tag resin-local-rollback:resin-resource-optimization-20261210 resin:dev-6
 - 业务验证：经代理访问 `https://example.com` 首批 6/6 成功，观测结束后的最终请求 1/1 为 HTTP 200 且正文匹配。Cloudflare trace 为 6/8；另有 1 次目标返回 403、1 次 curl TLS 错误 35。对应代理 CONNECT 记录为 HTTP 200/net_ok=true；两项目标层结果尚未完全定位，不计作端到端成功。
 - 发布时外层 wrapper 另输出 `bash: line 19: 0: command not found`；已核对发布入口 SHA-256 正确且仅 4 行，异常来源 wrapper 未留存。独立健康检查及完整 15 分钟观测通过；下次部署前核查该 wrapper 来源。
 - 回滚/观测归档目录：`/opt/docker_projects/Resin/backups/20261210T084729Z/resource-optimization-predeploy/`；其中保留发布前备份和 91 点观测记录。远端临时观测脚本已在汇总采样后移除。
+
+
+## 2026-12-24 本机第一批可靠性候选验收未通过并回滚
+
+- 仅本机 `E:/projects/github_projects/Resin`，项目/服务 `resin`；入口 `docker compose --project-name resin --env-file .env -f docker-compose.yml -f docker-compose.override.yml`。配置检查后缀 `config --quiet`，状态查询后缀 `ps`，发布/恢复后缀 `up -d --no-deps --no-build --force-recreate --timeout 75 resin`。
+- 保留 P1 后修复共享出站描述符所有权及熔断到期反馈，新增匿名诊断和只观察的影子统计。默认/五标签全量测试、Linux 全量 race、两套 vet 最终通过。候选 `964deb38170a-batch1-ccfe1143f520` / `sha256:b1d1976bd2dcdd64a4c84919ccc88ba8c4e3248be0e1abe8373b052548b3f8c2` 已实际构建部署，未提交或推送。
+- 候选三轮 30 次实际 HTTPS：23/30 HTTP 200，其中 4 次出口与租约不一致，严格 19/30；另 3 次 504、2 次 TLS EOF、1 次读取断开、1 次读取超时。复用 2/4。未满足 29/30 门槛，未继续后续批次或启用影子选路。
+- 候选 631 秒 / 22 次观测 healthz 与主平台全 200，无重启/OOM；全局 503 仍因健康节点比例不足。窗口低流量，不证明繁忙时段或 CPU 问题解决。
+- 已真实回滚原 P1 `964deb38170a-p1-c4c16f502791`，精确镜像 `sha256:90b3ea7b9cc90397d53a7c0a84f6fbd3232ee4eb446a473e54665d5d135833cf`，当前容器 `9065ef5ce75c534c96a1e0ad0df57037f9cf869837aaec3e0d994aca8aff46f4`。回滚后 120 秒 / 5 次观测主平台与 healthz 均 200；旧 P1 的同节点也复现出口记录不一致，尚未查明全部网络失败根因。
+- `.env`、两个 Compose 文件哈希、原三个外部卷、9200 端口及其他容器 ID 均复核不变；调试监听已恢复持久空配置。无数据库迁移、无订阅/阈值/被动熔断配置修改。Windows 目录与可变镜像标签为历史例外，下一次升级复核固定镜像发布；未变更共享代理、DNS、证书或远端实例。
+- 证据与恢复：`E:/temp_agent_dir/resin-batch1-20261224-132103/REPORT.md`、`changes.patch`、`files.json`、`orig/`、`evidence/`。恢复标签 `resin-local-rollback:batch1-20261224` 已核对；`python E:/temp_agent_dir/resin-batch1-20261224-132103/restore_deploy.py --check` 为只读预检，`--execute` 本轮已真实执行并复验成功，当前无需再执行。仓库保留未提交候选源码，不能将其误认为当前 P1 运行源树。
+
+
+## 2026-12-24 第一批出口一致性续接：候选仍未通过，恢复 P1
+
+- 仅本机 Resin；完成 fresh 出口探测、同 hash 出站换代 transport 缓存及节点/出站实例绑定，本轮改动 9 个 Go 文件（5 个修改、4 个新增）；原 P1/batch1 工作保留，未提交/push。
+- 默认/五标签全量、Linux 全量 race、两套 vet 均实际 exit=0；候选 `964deb38170a-egress-13c6ba26a2d5` / `sha256:28d728021473763f2ce84d447a24d45f0b09e248c703bb3a79c034dce49d64dd` 已真实构建、部署。30 次真实 HTTPS 严格17/30（9出口错配、4网络失败），复用4/4；未达29/30门槛，不进入后续批次。P1本轮基线24/30，样本不同不直接归因代码回归。
+- 候选22点/约630秒 healthz和主平台全200、全局503，无重启/OOM。额外2节点4次fresh探测2成功2失败，未查明全部一致性/网络根因；低流量CPU不证明繁忙问题或WireGuard已解决。
+- 已真实恢复 `964deb38170a-p1-c4c16f502791`，镜像 `sha256:90b3ea7b9cc90397d53a7c0a84f6fbd3232ee4eb446a473e54665d5d135833cf`，当前容器 `4596a5e380f183743303780f6f73eed431bbdc6b7a2f9f84eb5177a8167d1540`。回滚后5点/约120秒目标健康全200，最小真实HTTPS3/3、复用4/4；源码保留候选，与运行P1不同。
+- `.env`、两个Compose文件、原三卷和9200不变，debug保持空；无数据库结构/订阅配置/阈值/过滤变更。一次外部Muse容器重建在install前被检测阻断并留存旧/新基线，本轮未操作该项目；部署/回滚期间其他容器身份复核。
+- 证据：`E:/temp_agent_dir/resin-egress-20261224-1416/REPORT.md`、`changes.normalized.patch`、`files.json`、`resume-orig/`、`evidence/rollback-executed.json`。目标只读恢复预检：`python E:/temp_agent_dir/resin-egress-20261224-1416/restore_deploy.py --check`；`--execute`本轮已真实完成，当前无需再次执行。
+
+
+## 2026-12-25 本机最终可靠性修复与验收完成
+
+- 最终版本 `964deb38170a-complete-6ba54bc84641`，精确镜像 `sha256:c33fb9f3929b882f846ecb730abb166a88b6d1c70e0a182a4138e0d70f606e2d`，固定保留标签 `resin-final-accepted:20261225-6ba54bc84641`；当前容器 `2a11f6df11db410ac9d208c0c9615d8d0d52a5ab6f5caa5c8b4fde4be95f3c4c`。源码保留所有未提交工作，未提交/push，未部署远端。
+- 完成出站所有权、fresh HTTP1/2出口校准、owner/route快照、冷启动租约及标签边界、gRPC/HTTP2长流生命周期、真正硬setup截止和迟到timing/连接回收。默认/标签全量、Linux race和两套vet最终全通过。
+- 最终Default仅用现有Kitty Network、三分机场、proxy.enzonic.com（100G免费）三个来源；只改Default regex_filters，原订阅/其他平台保留，不新增购买。原大池筛选可恢复，但其外部来源漂移/失败风险也会恢复。
+- 固定最终配置2h混合负载+15min冷却：468/468成功、0出口错配，136点health/main ready全200、重启0/OOM0；服务器日志468条独立账户全部对齐。正常重建同镜像/profile持久核验后，HTTPS30/30、复用4/4、三轮30并发90/90、SOCKS5 HTTPS8/8。
+- 原三个外部卷、9200和.env/Compose SHA不变，debug仍空，无数据库结构迁移/依赖升级。最终SQLite VACUUM INTO备份各库quick_check通过，未声称跨库事务备份。全局ready仍503因健康库存比不足10%，两IPQS平台缺key及显式regex空平台按原限制保留，不降低阈值或清库存造200。
+- 报告/累积补丁/原件：`E:/temp_agent_dir/resin-budget-final-20261225-0525/REPORT.md`、`changes-cumulative.normalized.patch`、`cumulative-files.json`、`cumulative-orig/`。程序恢复只读：`python E:/temp_agent_dir/resin-budget-final-20261225-0525/restore_deploy.py --check`；原Default恢复只读：`python E:/temp_agent_dir/resin-budget-final-20261225-0525/reliable_profile.py --restore-check`；对应`--execute`/`--restore`仅需要回退时使用，当前不要无故执行。

@@ -77,6 +77,11 @@ func TestHTTPGetViaOutboundEarlyHandshake(t *testing.T) {
 	if err != nil || string(body) != "early-data-ok" {
 		t.Fatalf("lazy handshake request: body=%q err=%v", body, err)
 	}
+	// net/http can finish closing a non-reusable connection after Body.Read returns.
+	deadline := time.Now().Add(time.Second)
+	for !conn.closed.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if !conn.completed || !conn.closed.Load() {
 		t.Fatal("handshake did not finish or response connection was not released")
 	}

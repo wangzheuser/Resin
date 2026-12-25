@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -52,7 +54,7 @@ func normalizeOutboundTransportConfig(cfg OutboundTransportConfig) OutboundTrans
 // are reused and can be evicted on node removal.
 type OutboundTransportPool struct {
 	config      OutboundTransportConfig
-	transports  *xsync.Map[node.Hash, *http.Transport]
+	transports  *xsync.Map[node.Hash, transportEntry]
 	mu          sync.Mutex
 	order       []transportEntry
 	defaultSink MetricsEventSink
@@ -60,6 +62,7 @@ type OutboundTransportPool struct {
 
 type transportEntry struct {
 	hash      node.Hash
+	outbound  adapter.Outbound
 	transport *http.Transport
 }
 
@@ -75,7 +78,7 @@ func newOutboundTransportPoolWithConfig(cfg OutboundTransportConfig) *OutboundTr
 func NewOutboundTransportPool(cfg OutboundTransportConfig) *OutboundTransportPool {
 	return &OutboundTransportPool{
 		config:     normalizeOutboundTransportConfig(cfg),
-		transports: xsync.NewMap[node.Hash, *http.Transport](),
+		transports: xsync.NewMap[node.Hash, transportEntry](),
 	}
 }
 
@@ -91,29 +94,36 @@ func (p *OutboundTransportPool) SetMetricsSink(sink MetricsEventSink) {
 	p.mu.Unlock()
 }
 
-// Get returns a reusable transport for the given node hash.
+// Get reuses a transport only while its node hash and outbound instance match.
 func (p *OutboundTransportPool) Get(
 	hash node.Hash,
 	ob adapter.Outbound,
 	sink MetricsEventSink,
 ) *http.Transport {
 	p.mu.Lock()
-	if transport, ok := p.transports.Load(hash); ok {
+	current, ok := p.transports.Load(hash)
+	// shortcut: uncomparable outbounds are not reused; add explicit identity if they need pooling.
+	if ok && reflect.ValueOf(current.outbound).Comparable() && current.outbound == ob {
 		p.mu.Unlock()
-		return transport
+		return current.transport
+	}
+	var evicted []*http.Transport
+	if ok {
+		evicted = append(evicted, current.transport)
 	}
 	if sink == nil {
 		sink = p.defaultSink
 	}
 	transport := p.newReusableOutboundTransport(ob, sink)
-	p.transports.Store(hash, transport)
-	p.order = append(p.order, transportEntry{hash: hash, transport: transport})
-	var evicted []*http.Transport
+	entry := transportEntry{hash: hash, outbound: ob, transport: transport}
+	p.transports.Store(hash, entry)
+	p.order = slices.DeleteFunc(p.order, func(entry transportEntry) bool { return entry.hash == hash })
+	p.order = append(p.order, entry)
 	for len(p.order) > p.config.MaxTransports {
 		oldest := p.order[0]
 		p.order = p.order[1:]
 		current, ok := p.transports.Load(oldest.hash)
-		if !ok || current != oldest.transport {
+		if !ok || current.transport != oldest.transport {
 			continue
 		}
 		p.transports.Delete(oldest.hash)
@@ -129,21 +139,22 @@ func (p *OutboundTransportPool) Get(
 // Evict closes idle connections for one node transport and removes it from pool.
 func (p *OutboundTransportPool) Evict(hash node.Hash) {
 	p.mu.Lock()
-	transport, ok := p.transports.LoadAndDelete(hash)
+	entry, ok := p.transports.LoadAndDelete(hash)
+	p.order = slices.DeleteFunc(p.order, func(entry transportEntry) bool { return entry.hash == hash })
 	p.mu.Unlock()
-	if !ok || transport == nil {
+	if !ok || entry.transport == nil {
 		return
 	}
-	transport.CloseIdleConnections()
+	entry.transport.CloseIdleConnections()
 }
 
 // CloseAll closes idle connections and clears all pooled transports.
 func (p *OutboundTransportPool) CloseAll() {
 	p.mu.Lock()
 	var transports []*http.Transport
-	p.transports.Range(func(_ node.Hash, transport *http.Transport) bool {
-		if transport != nil {
-			transports = append(transports, transport)
+	p.transports.Range(func(_ node.Hash, entry transportEntry) bool {
+		if entry.transport != nil {
+			transports = append(transports, entry.transport)
 		}
 		return true
 	})
@@ -159,7 +170,7 @@ func (p *OutboundTransportPool) transportCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	count := 0
-	p.transports.Range(func(_ node.Hash, _ *http.Transport) bool {
+	p.transports.Range(func(_ node.Hash, _ transportEntry) bool {
 		count++
 		return true
 	})
@@ -171,10 +182,13 @@ func (p *OutboundTransportPool) newReusableOutboundTransport(ob adapter.Outbound
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dialCtx, cancel := netutil.ApplyDialDeadline(ctx)
 			defer cancel()
-			conn, err := ob.DialContext(dialCtx, network, M.ParseSocksaddr(addr))
-			if err == nil {
-				err = netutil.CompleteEarlyHandshake(dialCtx, conn)
-			}
+			conn, err := netutil.DialWithSetup(dialCtx, func(lifetime context.Context) (net.Conn, error) {
+				conn, err := ob.DialContext(lifetime, network, M.ParseSocksaddr(addr))
+				if err == nil {
+					err = netutil.CompleteEarlyHandshake(lifetime, conn)
+				}
+				return conn, err
+			})
 			if err != nil {
 				return nil, err
 			}

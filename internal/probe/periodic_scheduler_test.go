@@ -2,6 +2,7 @@ package probe
 
 import (
 	"fmt"
+	"net/netip"
 	"sort"
 	"testing"
 	"time"
@@ -191,5 +192,43 @@ func TestBoundedRecoveryCredit(t *testing.T) {
 	h.add(b, time.Time{}, int64(2*time.Hour))
 	if h.pop() != a {
 		t.Fatal("cold recovery starved")
+	}
+}
+
+func TestPeriodicEgressEarlyFailureSchedulesOverdueRetry(t *testing.T) {
+	pool, hashes := fairnessPool(t, 1)
+	e, _ := pool.GetEntry(hashes[0])
+	pool.RecordResult(e.Hash, true)
+	e.SetEgressIP(netip.MustParseAddr("203.0.113.7"))
+	now := time.Now()
+	cfg := periodicProbeConfig{egressInterval: 24 * time.Hour, latencyInterval: time.Hour}
+	e.LastEgressUpdate.Store(now.Add(-cfg.egressInterval + 10*time.Second).UnixNano())
+	e.LastEgressUpdateAttempt.Store(now.UnixNano())
+	s := newPeriodicProbeScheduler()
+	s.prepareLocked(pool, now, cfg)
+	s.promoteDueLocked(now.Add(time.Minute))
+	if s.egressReady[0].Len() != 0 {
+		t.Fatal("retried too soon")
+	}
+	later := now.Add(16 * time.Minute)
+	s.prepareLocked(pool, later, cfg)
+	s.promoteDueLocked(later)
+	if s.egressReady[0].Len() != 1 {
+		t.Fatal("missed overdue retry after early failure")
+	}
+	// A successful refresh must still wait for the normal interval.
+	e.LastEgressUpdate.Store(later.UnixNano())
+	e.LastEgressUpdateAttempt.Store(later.UnixNano())
+	s.prepareLocked(pool, later.Add(time.Minute), cfg)
+	s.promoteDueLocked(later.Add(time.Hour))
+	if s.egressReady[0].Len() != 0 {
+		t.Fatal("unexpected retry after success")
+	}
+
+	// A failed manual probe well before expiry must not cause a retry storm.
+	e.LastEgressUpdateAttempt.Store(later.Add(time.Hour).UnixNano())
+	s.prepareLocked(pool, later.Add(time.Hour), cfg)
+	if got := s.nodes[e.Hash].egress.deadline; !got.Equal(later.Add(cfg.egressInterval - periodicLookahead)) {
+		t.Fatalf("early manual probe shifted deadline to %v", got)
 	}
 }
