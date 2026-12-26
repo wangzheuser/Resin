@@ -221,3 +221,19 @@ docker tag resin-local-rollback:resin-resource-optimization-20261210 resin:dev-6
 - 端口耗尽专项压测：两轮各 100 个不同 UUID 并发 HTTPS CONNECT，成功数为 71/100、50/100，失败均为上游超时或 SSL EOF；压测期间新增 Windows 4231/4227 事件 0，Windows 动态端口峰值 1,527 个本地端点、唯一端口峰值 1,154，容器重启 0、OOM 0、unhealthy 0；冷却后唯一动态端口回落至 985。动态端口范围为 49152–65535 共 16,384。
 - 清理：确认验证通过后，按用户要求删除本机全部 28 个历史 Resin 镜像标签、`.codex-artifacts`、`.local` 交易/恢复备份和 14 个 `E:/temp_agent_dir/resin-*` 备份目录，仅保留运行镜像 `resin-resin:latest`（`d80b6e9f4a35`）和当前源码。`E:/temp_agent_dir/resin-fix-20261223-1248` 与 `E:/temp_agent_dir/resin-reliability-20261222-1904` 因包含隐藏 `.git` 或只读模块缓存文件，普通删除被 Windows 拒绝，当前保留并待进一步授权强制清理。本文其余历史回滚标签和备份路径不再可用。
 - 30/100 并发样本只覆盖短时高并发，未证明极端满载、持续故障节点或 Windows 宿主机动态端口长期趋势。
+
+## 2026-12-26 US 部署 c347293
+
+- 源码提交 c3472939412e63849f2e6530fbbb922126a416c5，Linux amd64 镜像 sha256:e744d7f398988f2ee46b6079ae211328054494c6ab546c8caa84d866416dbb14（resin:dev-c347293-amd64），归档 SHA-256 3d10feabd81a0f72f60b1f1be93d44c3e5564857f862e5327d829d1e89c63790；`/api/v1/system/info` 确认 version=dev-c347293-amd64、git_commit=c347293。
+- US 服务器 Compose 项目 resin、服务 resin、端口 9200、原三个卷、.env 内容未变；仅重建 resin，其他容器 ID 未变化。Compose 主文件新增 `RESIN_OUTBOUND_DIAL_RATE/BURST/CONCURRENCY/WAIT_TIMEOUT` 默认值 40/80/64/2s 并注入容器；target-egress overlay 镜像切换为 resin:dev-c347293-amd64。
+- 发布前在线备份 state/cache/metrics/request_logs 共 4 份 SQLite，quick_check 全部通过；state/cache 结构仍为 9/4，无迁移。
+- 验收：healthz=200、readyz=200、容器 running/healthy、restart=0、OOM=false；经 9200 代理 6 个不同账号请求 Cloudflare trace，CONNECT=200、HTTPS=200 6/6；日志无 panic/fatal/OOM/SQLite 锁/LOCAL_RESOURCE_EXHAUSTED。
+- 验证通过后按用户要求删除 US 服务器全部 Resin 备份（backups/、incoming/、旧镜像归档、compose .bak、.last_deploy_backup、/tmp/resin-*）及旧镜像标签 dev-6de32cff-amd64、dev-d8136854-amd64、perf-20261210-final，仅保留运行镜像 resin:dev-c347293-amd64；删除本机临时打包目录、历史备份目录 resin-fix-20261223-1248 与 resin-reliability-20261222-1904 及本机构建标签；本机运行镜像 resin-resin:latest 未动。
+
+## 2026-12-26 US2 部署 c347293
+
+- 源码提交 c3472939412e63849f2e6530fbbb922126a416c5，Linux amd64 镜像 sha256:7d27d286beb7938aba8be4d90a1ef30c97030fb5c3011b948e6bc4012ba11d4c（resin:dev-c347293-amd64），归档 SHA-256 7c36aeafcf73bed768f406f1d4f5f35a1ad096716dfcfb79708edb52dcc94ec2；`/api/v1/system/info` 确认 version=dev-c347293-amd64、git_commit=c347293。
+- US2 服务器 Compose 项目 resin、服务 resin、端口 172.17.0.1:9200、原三个卷、cpus 0.5 与内存 768/896 MiB、.env 内容均未变；仅重建 resin，其他容器 ID 未变化。主 Compose 与 target-egress overlay 镜像均切换为 resin:dev-c347293-amd64；overlay 显式加入 `RESIN_OUTBOUND_DIAL_RATE/BURST/CONCURRENCY/WAIT_TIMEOUT` 为 40/80/64/2s。
+- 发布前在线备份 state/cache/metrics/request_logs 共 4 份 SQLite，quick_check 全部通过。启动自动迁移 state 8→9（新增 platforms.egress_filter_json，默认 '{}'，8 个平台均为空条件）与 cache 3→4（新建 egress_intel、egress_intel_budget，0 行）；迁移后两库 quick_check 通过。
+- 验收：healthz=200、readyz=200、容器 running/healthy、restart=0、OOM=false；经 172.17.0.1:9200 使用 6 个不同账号请求 Cloudflare trace，CONNECT=200、HTTPS=200 6/6；等待 60 秒后状态不变，日志无 panic/fatal/OOM/SQLite 锁/LOCAL_RESOURCE_EXHAUSTED。
+- 验证通过后按用户要求删除 US2 全部 Resin 备份与无用文件（backups/ 全部历史与本次备份、incoming/、旧镜像标签 perf-20261210-final、dev-6de32cff-amd64 与 resin-local-rollback:resin-resource-optimization-us2-predeploy-20261210、/tmp/resin-* 临时文件），仅保留运行镜像 resin:dev-c347293-amd64；同时删除本机临时打包目录与本机构建标签，本机运行镜像 resin-resin:latest 未动。回滚现在需要从旧提交重新构建镜像并手工执行 state 000009 与 cache 000004 down migrations。
