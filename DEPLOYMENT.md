@@ -207,5 +207,6 @@ docker tag resin-local-rollback:resin-resource-optimization-20261210 resin:dev-6
 - 发布前在线备份 state、cache、metrics 和 request log 共 4 份 SQLite 数据库，逐一执行 quick_check 并保存 SHA-256。迁移由 state 8/cache 3 升到 state 9/cache 4，dirty=0。备份目录 /opt/docker_projects/Resin/backups/20261226T042746Z-d8136854-us/，目录和敏感备份权限为 0700/0600。旧镜像回滚标签 resin-local-rollback:us-d8136854-20261226，镜像 ID sha256:4da7f164c5701c17ad19e51fe3c4fc9d86173d774f037df1f09440c9ee10aba4。
 - 发布前 .env 权限为 0644，已收紧至 0600。没有修改 .env 内容、Compose 文件、overlay 或其他服务。
 - 发布后 healthz=200、readyz=200，容器 healthy，重启 0、OOM 0。经 9200 代理请求 Cloudflare trace，CONNECT 200、HTTPS 200，响应含出口 IP。16 个每分钟观察点全部为 running/healthy，两个端点都为 200。CPU 范围 0.28%–12.40%，RSS 范围 89.7–167.8 MiB。启动日志中的 panic、OOM、SQLite 锁和丢弃计数均为 0。
-- 配置和状态命令为 scripts/deploy-resin.sh config -q 与 scripts/deploy-resin.sh ps。证据目录包含发布基线、SQLite 备份与清单、真实代理验证脚本、16 点 observation.tsv 和发布后容器快照。
+- 配置和状态命令为 scripts/deploy-resin.sh config -q 与 scripts/deploy-resin.sh ps。本次发布证据原存于下述备份目录，已于 2026-12-26 按用户要求清理。
 - 回滚需同时处理数据库版本，不能只切换镜像。部署时复核 8 个平台的 egress_filter_json 均为空，egress_intel 与预算表均为 0 行。若回滚，先停止 Resin 并重新检查、备份当前数据库，再执行 state 000009 与 cache 000004 down migrations；确认 quick_check 通过且版本为 state 8/cache 3、dirty=0 后再恢复旧镜像。
+- 2026-12-26 按用户要求删除本次部署的 SQLite/配置备份目录、服务器上传临时目录和本地镜像打包目录，并移除本轮添加的回滚镜像标签。部署前已存在的 resin:perf-20261210-final 标签及历史备份目录保留。
