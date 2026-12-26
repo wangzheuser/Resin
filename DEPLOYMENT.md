@@ -198,3 +198,13 @@ docker tag resin-local-rollback:resin-resource-optimization-20261210 resin:dev-6
 - 固定最终配置2h混合负载+15min冷却：468/468成功、0出口错配，136点health/main ready全200、重启0/OOM0；服务器日志468条独立账户全部对齐。正常重建同镜像/profile持久核验后，HTTPS30/30、复用4/4、三轮30并发90/90、SOCKS5 HTTPS8/8。
 - 原三个外部卷、9200和.env/Compose SHA不变，debug仍空，无数据库结构迁移/依赖升级。最终SQLite VACUUM INTO备份各库quick_check通过，未声称跨库事务备份。全局ready仍503因健康库存比不足10%，两IPQS平台缺key及显式regex空平台按原限制保留，不降低阈值或清库存造200。
 - 报告/累积补丁/原件：`E:/temp_agent_dir/resin-budget-final-20261225-0525/REPORT.md`、`changes-cumulative.normalized.patch`、`cumulative-files.json`、`cumulative-orig/`。程序恢复只读：`python E:/temp_agent_dir/resin-budget-final-20261225-0525/restore_deploy.py --check`；原Default恢复只读：`python E:/temp_agent_dir/resin-budget-final-20261225-0525/reliable_profile.py --restore-check`；对应`--execute`/`--restore`仅需要回退时使用，当前不要无故执行。
+
+
+## 2026-12-26 US 部署 d8136854
+
+- 源码提交 d81368545076ecee90c016672ffbb59aadac8b07。Linux amd64 镜像 sha256:8a4305c8cc12e0182294520dd1ba74440fa4481ab6ddb6a33b7140f8dc4a8dc9，构建提交标识 d8136854。镜像归档 SHA-256 为 ab7d5e4e5f4eb01321c2039fbe0c05980bfa2c52acf4380ad0e9666dfef5399f。
+- 保留 US 原 Compose 项目 resin、主配置与 target-egress overlay、deploy-resin.sh、端口 9200 及原三个卷 resin_resin_cache、resin_resin_state、resin_resin_log。只重建 Resin，其他容器 ID 未变化。
+- 发布前在线备份 state、cache、metrics 和 request log 共 4 份 SQLite 数据库，逐一执行 quick_check 并保存 SHA-256。迁移由 state 8/cache 3 升到 state 9/cache 4，dirty=0。备份目录 /opt/docker_projects/Resin/backups/20261226T042746Z-d8136854-us/，目录和敏感备份权限为 0700/0600。旧镜像回滚标签 resin-local-rollback:us-d8136854-20261226，镜像 ID sha256:4da7f164c5701c17ad19e51fe3c4fc9d86173d774f037df1f09440c9ee10aba4。
+- 发布前 .env 权限为 0644，已收紧至 0600。没有修改 .env 内容、Compose 文件、overlay 或其他服务。
+- 发布后 healthz=200、readyz=200，容器 healthy，重启 0、OOM 0。经 9200 代理请求 Cloudflare trace，CONNECT 200、HTTPS 200，响应含出口 IP。16 个每分钟观察点全部为 running/healthy，两个端点都为 200。CPU 范围 0.28%–12.40%，RSS 范围 89.7–167.8 MiB。启动日志中的 panic、OOM、SQLite 锁和丢弃计数均为 0。
+- 配置和状态命令为 scripts/deploy-resin.sh config -q 与 scripts/deploy-resin.sh ps。证据目录包含发布基线、SQLite 备份与清单、真实代理验证脚本、16 点 observation.tsv 和发布后容器快照。
