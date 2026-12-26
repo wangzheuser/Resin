@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Resinat/Resin/internal/model"
+	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
@@ -74,6 +75,56 @@ func TestForwardProxyRetriesSafeHTTPOnDialFailure(t *testing.T) {
 	waitForNodeFailureCount(t, firstEntry, 1)
 	if stats := env.router.TargetEgressStats(); stats.FailoverAttempts != 1 || stats.FailoverSuccesses != 1 {
 		t.Fatalf("failover stats: %+v", stats)
+	}
+}
+
+func TestForwardProxyLocalResourceExhaustionDoesNotFailover(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	firstHash := node.HashFromRawOptions(json.RawMessage(`{"type":"stub","server":"127.0.0.1","server_port":1}`))
+	firstEntry, ok := env.pool.GetEntry(firstHash)
+	if !ok {
+		t.Fatal("initial node not found")
+	}
+	var firstOutbound adapter.Outbound = &mockOutbound{dialFunc: func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		return nil, netutil.ErrDialGateBusy
+	}}
+	firstEntry.Outbound.Store(&firstOutbound)
+
+	var secondCalls atomic.Int32
+	addFailoverNode(t, env, `{"type":"stub","server":"127.0.0.2","server_port":2}`, "203.0.113.11",
+		func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+			secondCalls.Add(1)
+			return nil, errors.New("must not retry")
+		})
+	installStickyLease(t, env.router, "acct-local", firstHash, firstEntry.GetEgressIP())
+
+	fp := NewForwardProxy(ForwardProxyConfig{
+		ProxyToken: "tok",
+		Router:     env.router,
+		Pool:       env.pool,
+		Health:     env.pool,
+		Events:     NoOpEventEmitter{},
+	})
+	defer fp.transportPool.CloseAll()
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.Header.Set("Proxy-Authorization", basicAuth("tok", "plat:acct-local"))
+	w := httptest.NewRecorder()
+	fp.ServeHTTP(w, req)
+
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("X-Resin-Error") != "LOCAL_RESOURCE_EXHAUSTED" {
+		t.Fatalf("status=%d resin_error=%q body=%q", w.Code, w.Header().Get("X-Resin-Error"), w.Body.String())
+	}
+	if w.Header().Get("Retry-After") != "2" {
+		t.Fatalf("Retry-After = %q, want 2", w.Header().Get("Retry-After"))
+	}
+	if secondCalls.Load() != 0 {
+		t.Fatalf("replacement dials = %d, want 0", secondCalls.Load())
+	}
+	if firstEntry.FailureCount.Load() != 0 {
+		t.Fatalf("failure count = %d, want 0", firstEntry.FailureCount.Load())
+	}
+	if stats := env.router.TargetEgressStats(); stats.FailoverAttempts != 0 {
+		t.Fatalf("failover attempts = %d, want 0", stats.FailoverAttempts)
 	}
 }
 

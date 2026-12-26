@@ -40,6 +40,10 @@ type systemEnvConfigResponse struct {
 	ProxyConnectIdleTimeout                         config.Duration `json:"proxy_connect_idle_timeout"`
 	ProxyConnectMaxLifetime                         config.Duration `json:"proxy_connect_max_lifetime"`
 	MaxInboundConnections                           int             `json:"max_inbound_connections"`
+	OutboundDialRate                                int             `json:"outbound_dial_rate"`
+	OutboundDialBurst                               int             `json:"outbound_dial_burst"`
+	OutboundDialConcurrency                         int             `json:"outbound_dial_concurrency"`
+	OutboundDialWaitTimeout                         config.Duration `json:"outbound_dial_wait_timeout"`
 	ProxyBypassRules                                []string        `json:"proxy_bypass_rules"`
 	RequestLogQueueSize                             int             `json:"request_log_queue_size"`
 	RequestLogQueueFlushBatchSize                   int             `json:"request_log_queue_flush_batch_size"`
@@ -161,6 +165,10 @@ func systemEnvConfigSnapshot(envCfg *config.EnvConfig, requestLogServices ...*re
 		ProxyConnectIdleTimeout:                         config.Duration(envCfg.ProxyConnectIdleTimeout),
 		ProxyConnectMaxLifetime:                         config.Duration(envCfg.ProxyConnectMaxLifetime),
 		MaxInboundConnections:                           envCfg.MaxInboundConnections,
+		OutboundDialRate:                                envCfg.OutboundDialRate,
+		OutboundDialBurst:                               envCfg.OutboundDialBurst,
+		OutboundDialConcurrency:                         envCfg.OutboundDialConcurrency,
+		OutboundDialWaitTimeout:                         config.Duration(envCfg.OutboundDialWaitTimeout),
 		ProxyBypassRules:                                append([]string(nil), envCfg.ProxyBypassRules...),
 		RequestLogQueueSize:                             envCfg.RequestLogQueueSize,
 		RequestLogQueueFlushBatchSize:                   envCfg.RequestLogQueueFlushBatchSize,

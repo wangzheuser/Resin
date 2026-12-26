@@ -60,6 +60,10 @@ type EnvConfig struct {
 	ProxyConnectIdleTimeout                         time.Duration
 	ProxyConnectMaxLifetime                         time.Duration
 	MaxInboundConnections                           int
+	OutboundDialRate                                int
+	OutboundDialBurst                               int
+	OutboundDialConcurrency                         int
+	OutboundDialWaitTimeout                         time.Duration
 
 	// Request log
 	RequestLogQueueSize           int
@@ -162,6 +166,10 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	// Keep the process-level admission cap below the host's typical local TCP
 	// budget. Long-lived CONNECT clients are counted until their socket closes.
 	cfg.MaxInboundConnections = envInt("RESIN_MAX_INBOUND_CONNECTIONS", 256, &errs)
+	cfg.OutboundDialRate = envInt("RESIN_OUTBOUND_DIAL_RATE", 40, &errs)
+	cfg.OutboundDialBurst = envInt("RESIN_OUTBOUND_DIAL_BURST", 80, &errs)
+	cfg.OutboundDialConcurrency = envInt("RESIN_OUTBOUND_DIAL_CONCURRENCY", 64, &errs)
+	cfg.OutboundDialWaitTimeout = envDuration("RESIN_OUTBOUND_DIAL_WAIT_TIMEOUT", 2*time.Second, &errs)
 
 	// --- Request log ---
 	cfg.RequestLogQueueSize = envInt("RESIN_REQUEST_LOG_QUEUE_SIZE", 8192, &errs)
@@ -373,6 +381,15 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	validatePositive("RESIN_MAX_INBOUND_CONNECTIONS", cfg.MaxInboundConnections, &errs)
 	if cfg.MaxInboundConnections > 100000 {
 		errs = append(errs, "RESIN_MAX_INBOUND_CONNECTIONS must be <= 100000")
+	}
+	validatePositive("RESIN_OUTBOUND_DIAL_RATE", cfg.OutboundDialRate, &errs)
+	validatePositive("RESIN_OUTBOUND_DIAL_BURST", cfg.OutboundDialBurst, &errs)
+	validatePositive("RESIN_OUTBOUND_DIAL_CONCURRENCY", cfg.OutboundDialConcurrency, &errs)
+	if cfg.OutboundDialRate > 100000 || cfg.OutboundDialBurst > 100000 || cfg.OutboundDialConcurrency > 100000 {
+		errs = append(errs, "outbound dial limits must be <= 100000")
+	}
+	if cfg.OutboundDialWaitTimeout <= 0 {
+		errs = append(errs, "RESIN_OUTBOUND_DIAL_WAIT_TIMEOUT must be positive")
 	}
 	if cfg.ProxyTransportMaxIdleConnsPerHost > cfg.ProxyTransportMaxIdleConns {
 		errs = append(

@@ -319,7 +319,7 @@ func prepareConnectTunnel(
 			}
 			// The per-attempt budget can be spent while the overall setup
 			// deadline remains available for one different route.
-			if attempt == 0 && ctx.Err() == nil {
+			if attempt == 0 && ctx.Err() == nil && !netutil.IsLocalResourceExhausted(err) {
 				initialProxyErr = proxyErr
 				initialUpstreamErr = err
 				excludedEgressIPs[routed.Route.EgressIP] = struct{}{}
@@ -403,7 +403,9 @@ func prepareConnectTunnel(
 
 func prepareDirectConnectTunnel(ctx context.Context, deps tunnelDeps, target string) tunnelPrepareResult {
 	var dialer net.Dialer
-	rawConn, err := dialer.DialContext(ctx, "tcp", target)
+	rawConn, err := netutil.DialWithSetup(ctx, func(lifetime context.Context) (net.Conn, error) {
+		return dialer.DialContext(lifetime, "tcp", target)
+	})
 	if err != nil {
 		err = requestFailure(ctx, err)
 		proxyErr := classifyConnectError(err)

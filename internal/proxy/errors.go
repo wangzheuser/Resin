@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/outbound"
 	"github.com/Resinat/Resin/internal/routing"
 )
@@ -80,6 +81,11 @@ var (
 		ResinError: "UPSTREAM_REQUEST_FAILED",
 		Message:    "Upstream request failed",
 	}
+	ErrLocalResourceExhausted = &ProxyError{
+		HTTPCode:   http.StatusServiceUnavailable,
+		ResinError: "LOCAL_RESOURCE_EXHAUSTED",
+		Message:    "Local outbound connection capacity is temporarily exhausted",
+	}
 	ErrInternalError = &ProxyError{
 		HTTPCode:   http.StatusInternalServerError,
 		ResinError: "INTERNAL_ERROR",
@@ -92,6 +98,9 @@ var (
 func writeProxyError(w http.ResponseWriter, pe *ProxyError) {
 	if pe.HTTPCode == http.StatusProxyAuthRequired {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="Resin"`)
+	}
+	if pe == ErrLocalResourceExhausted {
+		w.Header().Set("Retry-After", "2")
 	}
 	w.Header().Set("X-Resin-Error", pe.ResinError)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -116,7 +125,9 @@ func requestFailure(ctx context.Context, err error) error {
 }
 
 func localTransportFailure(err error) bool {
-	return errors.Is(err, outbound.ErrOutboundBuilderClosed) || errors.Is(err, errUpstreamCanceled)
+	return errors.Is(err, outbound.ErrOutboundBuilderClosed) ||
+		errors.Is(err, errUpstreamCanceled) ||
+		netutil.IsLocalResourceExhausted(err)
 }
 
 // classifyUpstreamError maps an upstream error to the appropriate ProxyError.
@@ -130,6 +141,9 @@ func classifyUpstreamError(err error) *ProxyError {
 	// Client-initiated cancel — not a node failure.
 	if errors.Is(err, context.Canceled) {
 		return nil
+	}
+	if netutil.IsLocalResourceExhausted(err) {
+		return ErrLocalResourceExhausted
 	}
 	// Timeout (context deadline or OS-level).
 	if os.IsTimeout(err) || errors.Is(err, context.DeadlineExceeded) {
@@ -149,6 +163,9 @@ func classifyConnectError(err error) *ProxyError {
 	}
 	if errors.Is(err, context.Canceled) {
 		return nil
+	}
+	if netutil.IsLocalResourceExhausted(err) {
+		return ErrLocalResourceExhausted
 	}
 	if os.IsTimeout(err) || errors.Is(err, context.DeadlineExceeded) {
 		return ErrUpstreamTimeout

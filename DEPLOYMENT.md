@@ -210,3 +210,14 @@ docker tag resin-local-rollback:resin-resource-optimization-20261210 resin:dev-6
 - 配置和状态命令为 scripts/deploy-resin.sh config -q 与 scripts/deploy-resin.sh ps。本次发布证据原存于下述备份目录，已于 2026-12-26 按用户要求清理。
 - 回滚需同时处理数据库版本，不能只切换镜像。部署时复核 8 个平台的 egress_filter_json 均为空，egress_intel 与预算表均为 0 行。若回滚，先停止 Resin 并重新检查、备份当前数据库，再执行 state 000009 与 cache 000004 down migrations；确认 quick_check 通过且版本为 state 8/cache 3、dirty=0 后再恢复旧镜像。
 - 2026-12-26 按用户要求删除本次部署的 SQLite/配置备份目录、服务器上传临时目录和本地镜像打包目录，并移除本轮添加的回滚镜像标签。部署前已存在的 resin:perf-20261210-final 标签及历史备份目录保留。
+
+## 2026-12-26 本机出站拨号闸门与本地资源耗尽保护
+
+- 仅本机 `resin` 服务；入口沿用 `docker compose --env-file .env`，Compose 项目/服务均为 `resin`，主配置和本机 override、三个外部卷、9200 端口均未修改。构建/发布命令为 `docker compose --env-file .env build resin` 和 `docker compose --env-file .env up -d --no-deps --force-recreate --timeout 75 resin`。
+- 运行镜像 `sha256:d80b6e9f4a350fbbf56d3c90aef53499d6fa2c15880a85b1563d1f1625802650`（`resin-resin:latest`），当前容器 `0fcee117c514d312b18dd0fe11ea5a9e32c5744d1c128dbb564f2486d3621a3e`；源码基线 `085a029` 加本轮改动。历史旧镜像与备份在验证通过后按用户要求清理，仅保留当前运行镜像。
+- 默认出站闸门：`RESIN_OUTBOUND_DIAL_RATE=40`、`RESIN_OUTBOUND_DIAL_BURST=80`、`RESIN_OUTBOUND_DIAL_CONCURRENCY=64`、`RESIN_OUTBOUND_DIAL_WAIT_TIMEOUT=2s`。闸门挂在 `DialWithSetup`，覆盖 CONNECT/SOCKS5、正向/反向 HTTP 新拨号、探测、出口验证和中转候选；中转候选的后续重试额外消耗速率令牌，已建立的长连接在拨号返回后立即释放名额。
+- 本地资源耗尽（包括拨号闸门繁忙）统一返回 HTTP 503 `X-Resin-Error: LOCAL_RESOURCE_EXHAUSTED` 与 `Retry-After: 2`，SOCKS5 返回 network unreachable；不记录节点故障、不删除租约、不触发故障切换或中转候选重试。
+- 验收：`go test ./... -count=1 -timeout=180s` 通过 1525 项，`go vet ./...` 通过，Windows amd64 交叉编译通过；容器 running/healthy，restart=0，OOM=false，`/healthz=200`，`/readyz=503` 仍为既有 `healthy_node_ratio_below_threshold`。30 个不同 UUID 并发真实 HTTPS CONNECT 24/30 成功，其余为上游超时/SSL EOF/502/504，无 `LOCAL_RESOURCE_EXHAUSTED`、panic、fatal 或 SQLite 锁错误。
+- 端口耗尽专项压测：两轮各 100 个不同 UUID 并发 HTTPS CONNECT，成功数为 71/100、50/100，失败均为上游超时或 SSL EOF；压测期间新增 Windows 4231/4227 事件 0，Windows 动态端口峰值 1,527 个本地端点、唯一端口峰值 1,154，容器重启 0、OOM 0、unhealthy 0；冷却后唯一动态端口回落至 985。动态端口范围为 49152–65535 共 16,384。
+- 清理：确认验证通过后，按用户要求删除本机全部 28 个历史 Resin 镜像标签、`.codex-artifacts`、`.local` 交易/恢复备份和 14 个 `E:/temp_agent_dir/resin-*` 备份目录，仅保留运行镜像 `resin-resin:latest`（`d80b6e9f4a35`）和当前源码。`E:/temp_agent_dir/resin-fix-20261223-1248` 与 `E:/temp_agent_dir/resin-reliability-20261222-1904` 因包含隐藏 `.git` 或只读模块缓存文件，普通删除被 Windows 拒绝，当前保留并待进一步授权强制清理。本文其余历史回滚标签和备份路径不再可用。
+- 30/100 并发样本只覆盖短时高并发，未证明极端满载、持续故障节点或 Windows 宿主机动态端口长期趋势。

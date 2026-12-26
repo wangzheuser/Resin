@@ -42,6 +42,10 @@ func newTestServer() *Server {
 		ProxyConnectIdleTimeout:                         time.Minute,
 		ProxyConnectMaxLifetime:                         30 * time.Minute,
 		MaxInboundConnections:                           256,
+		OutboundDialRate:                                40,
+		OutboundDialBurst:                               80,
+		OutboundDialConcurrency:                         64,
+		OutboundDialWaitTimeout:                         2 * time.Second,
 		ProxyBypassRules:                                []string{"localhost", "127.*"},
 		RequestLogQueueSize:                             8192,
 		RequestLogQueueFlushBatchSize:                   4096,
@@ -328,8 +332,8 @@ func TestSystemEnvConfig_OK(t *testing.T) {
 	if body["probe_timeout"] != "15s" {
 		t.Errorf("probe_timeout: got %q, want %q", body["probe_timeout"], "15s")
 	}
-	if body["max_inbound_connections"] != float64(256) || body["proxy_transport_max_transports"] != float64(256) {
-		t.Errorf("runtime limits missing: inbound=%v transports=%v", body["max_inbound_connections"], body["proxy_transport_max_transports"])
+	if body["max_inbound_connections"] != float64(256) || body["proxy_transport_max_transports"] != float64(256) || body["outbound_dial_rate"] != float64(40) || body["outbound_dial_burst"] != float64(80) || body["outbound_dial_concurrency"] != float64(64) || body["outbound_dial_wait_timeout"] != "2s" {
+		t.Errorf("runtime limits missing: inbound=%v transports=%v dial=%v/%v/%v/%v", body["max_inbound_connections"], body["proxy_transport_max_transports"], body["outbound_dial_rate"], body["outbound_dial_burst"], body["outbound_dial_concurrency"], body["outbound_dial_wait_timeout"])
 	}
 	if body["request_log_dropped_count"] != float64(0) || body["request_log_queue_depth"] != float64(0) {
 		t.Errorf("request log stats missing: dropped=%v depth=%v", body["request_log_dropped_count"], body["request_log_queue_depth"])

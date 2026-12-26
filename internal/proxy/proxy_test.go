@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/Resinat/Resin/internal/model"
+	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/routing"
@@ -614,6 +616,20 @@ func TestClassifyConnectError_Canceled(t *testing.T) {
 	pe := classifyConnectError(canceledErr{})
 	if pe != nil {
 		t.Fatalf("expected nil for canceled, got %v", pe)
+	}
+}
+
+func TestClassifyLocalResourceExhausted(t *testing.T) {
+	for _, err := range []error{netutil.ErrDialGateBusy, syscall.EADDRNOTAVAIL} {
+		if got := classifyConnectError(err); got != ErrLocalResourceExhausted {
+			t.Fatalf("classifyConnectError(%v) = %v", err, got)
+		}
+		if got := classifyUpstreamError(err); got != ErrLocalResourceExhausted {
+			t.Fatalf("classifyUpstreamError(%v) = %v", err, got)
+		}
+		if !localTransportFailure(err) {
+			t.Fatalf("localTransportFailure(%v) = false", err)
+		}
 	}
 }
 

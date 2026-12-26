@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Resinat/Resin/internal/config"
+	"github.com/Resinat/Resin/internal/netutil"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -613,6 +614,62 @@ func TestSocks5Inbound_CONNECTDialFailure_ReturnsGeneralFailure(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("expected RecordResult call for SOCKS5 CONNECT failure")
+}
+
+func TestSocks5Inbound_LocalResourceExhaustionReturnsNetworkUnreachable(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	emitter := newMockEventEmitter()
+	health := &mockHealthRecorder{}
+
+	setProxyE2EOutboundDialFunc(t, env, func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		return nil, netutil.ErrDialGateBusy
+	})
+
+	inbound := NewSocks5Inbound(Socks5InboundConfig{
+		ProxyToken:  "tok",
+		AuthVersion: string(config.AuthVersionV1),
+		Router:      env.router,
+		Pool:        env.pool,
+		Health:      health,
+		Events:      emitter,
+	})
+
+	clientConn, reader, done := startSocks5Session(t, inbound)
+	defer clientConn.Close()
+
+	writeAll(t, clientConn, []byte{socks5Version, 1, socks5MethodUserPass})
+	if got := readExactly(t, reader, 2); got[1] != socks5MethodUserPass {
+		t.Fatalf("selected method: got %d, want %d", got[1], socks5MethodUserPass)
+	}
+
+	writeAll(t, clientConn, socks5UserPassPacket("plat.acct", "tok"))
+	if got := readExactly(t, reader, 2); got[1] != socks5UserPassStatusSuccess {
+		t.Fatalf("auth status: got %d, want %d", got[1], socks5UserPassStatusSuccess)
+	}
+
+	writeAll(t, clientConn, socks5ConnectIPv4Packet("127.0.0.1:443"))
+	reply := readExactly(t, reader, 10)
+	if reply[0] != socks5Version || reply[1] != socks5ReplyNetworkUnreachable {
+		t.Fatalf("connect reply: got %v, want network unreachable", reply)
+	}
+
+	_ = clientConn.Close()
+	<-done
+
+	select {
+	case logEv := <-emitter.logCh:
+		if logEv.ResinError != ErrLocalResourceExhausted.ResinError {
+			t.Fatalf("ResinError: got %q, want %q", logEv.ResinError, ErrLocalResourceExhausted.ResinError)
+		}
+		if logEv.NetOK {
+			t.Fatal("NetOK: got true, want false")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected SOCKS5 failure log event")
+	}
+	if health.resultCalls.Load() != 0 {
+		t.Fatalf("local resource exhaustion recorded %d node health results", health.resultCalls.Load())
+	}
 }
 
 func TestSocks5Inbound_ClientCloseBeforeSuccessReplyDoesNotCancelPrepareDial(t *testing.T) {

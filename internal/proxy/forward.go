@@ -463,7 +463,7 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if attempt == 0 && hasRoute && r.Context().Err() == nil && canRetryForwardRequest(r, upstreamTrace) {
+		if attempt == 0 && hasRoute && r.Context().Err() == nil && !netutil.IsLocalResourceExhausted(err) && canRetryForwardRequest(r, upstreamTrace) {
 			excludedEgressIPs[route.EgressIP] = struct{}{}
 			p.router.RecordRouteFailover(nil)
 			logRouteFailover("retry", initialRoute, routing.RouteResult{}, r.Host, summarizeUpstreamError(err).Kind, decisionID)

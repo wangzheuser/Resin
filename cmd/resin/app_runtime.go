@@ -60,6 +60,12 @@ func run() error {
 	if warning := authVersionStartupWarning(envCfg.AuthVersion); warning != "" {
 		startupWarnf("%s", warning)
 	}
+	netutil.SetDefaultDialGate(netutil.NewDialGate(netutil.DialGateConfig{
+		RatePerSecond: float64(envCfg.OutboundDialRate),
+		Burst:         envCfg.OutboundDialBurst,
+		Concurrency:   envCfg.OutboundDialConcurrency,
+		WaitTimeout:   envCfg.OutboundDialWaitTimeout,
+	}))
 
 	engine, dbCloser, err := state.PersistenceBootstrap(envCfg.StateDir, envCfg.CacheDir)
 	if err != nil {

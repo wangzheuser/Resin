@@ -214,7 +214,9 @@ func newDirectHTTPTransport(cfg OutboundTransportConfig, sink MetricsEventSink) 
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dialCtx, cancel := netutil.ApplyDialDeadline(ctx)
 			defer cancel()
-			conn, err := dialer.DialContext(dialCtx, network, addr)
+			conn, err := netutil.DialWithSetup(dialCtx, func(lifetime context.Context) (net.Conn, error) {
+				return dialer.DialContext(lifetime, network, addr)
+			})
 			if err != nil {
 				return nil, err
 			}

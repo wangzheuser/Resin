@@ -26,6 +26,7 @@ const (
 	socks5AddressTypeIPv6         = 0x04
 	socks5ReplySucceeded          = 0x00
 	socks5ReplyGeneralFailure     = 0x01
+	socks5ReplyNetworkUnreachable = 0x03
 	socks5ReplyCommandUnsupported = 0x07
 	socks5ReplyAddressUnsupported = 0x08
 	socks5UserPassVersion         = 0x01
@@ -148,7 +149,11 @@ func (s *Socks5Inbound) ServeConnContext(baseCtx context.Context, conn net.Conn)
 				lifecycle.setUpstreamError(prepare.upstreamStage, prepare.upstreamErr)
 			}
 			lifecycle.setNetOK(false)
-			_ = writeSocks5Reply(conn, socks5ReplyGeneralFailure, nil)
+			replyCode := byte(socks5ReplyGeneralFailure)
+			if prepare.proxyErr == ErrLocalResourceExhausted {
+				replyCode = socks5ReplyNetworkUnreachable
+			}
+			_ = writeSocks5Reply(conn, replyCode, nil)
 		} else if prepare.canceled {
 			lifecycle.finished.TunnelOutcome = "canceled"
 			lifecycle.setNetOK(true)

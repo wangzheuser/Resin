@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
 	"github.com/sagernet/sing-box/adapter"
@@ -156,6 +157,11 @@ func (d *platformRelayDialer) DialContext(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if i > 0 {
+			if err := netutil.WaitDefaultDialToken(ctx); err != nil {
+				return nil, err
+			}
+		}
 		candidate := candidates[(start+i)%len(candidates)]
 		conn, dialErr := candidate.outbound.DialContext(ctx, network, destination)
 		if dialErr == nil {
@@ -168,6 +174,9 @@ func (d *platformRelayDialer) DialContext(
 		}
 		if conn != nil {
 			_ = conn.Close()
+		}
+		if netutil.IsLocalResourceExhausted(dialErr) {
+			return nil, dialErr
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr

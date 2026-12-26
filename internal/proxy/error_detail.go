@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Resinat/Resin/internal/netutil"
 	ws "github.com/sagernet/ws"
 )
 
@@ -50,7 +51,7 @@ func summarizeUpstreamError(err error) upstreamErrorDetail {
 // shouldRecordTargetEgressFailure excludes client cancellation and HTTP status responses from target circuits.
 func shouldRecordTargetEgressFailure(detail upstreamErrorDetail) bool {
 	switch detail.Kind {
-	case "", "canceled", "http_status_error", "zero_traffic", "no_ingress_traffic", "no_egress_traffic":
+	case "", "canceled", "http_status_error", "zero_traffic", "no_ingress_traffic", "no_egress_traffic", "local_resource_exhausted":
 		return false
 	default:
 		return true
@@ -82,6 +83,9 @@ func classifyUpstreamErrKind(err error, errno string) string {
 		return "no_egress_traffic"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
+	}
+	if netutil.IsLocalResourceExhausted(err) {
+		return "local_resource_exhausted"
 	}
 	if os.IsTimeout(err) || errors.Is(err, context.DeadlineExceeded) {
 		return "timeout"

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Resinat/Resin/internal/model"
+	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/routing"
 	"github.com/Resinat/Resin/internal/subscription"
@@ -28,6 +29,52 @@ type connectTestEarlyConn struct {
 	handshakeErr error
 	handshakes   atomic.Int32
 	closed       atomic.Bool
+}
+
+func TestPrepareConnectTunnelLocalResourceExhaustionDoesNotFailover(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	firstHash := node.HashFromRawOptions(json.RawMessage(`{"type":"stub","server":"127.0.0.1","server_port":1}`))
+	firstEntry, ok := env.pool.GetEntry(firstHash)
+	if !ok {
+		t.Fatal("initial node not found")
+	}
+	var firstOutbound adapter.Outbound = &mockOutbound{dialFunc: func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		return nil, netutil.ErrDialGateBusy
+	}}
+	firstEntry.Outbound.Store(&firstOutbound)
+
+	var secondCalls atomic.Int32
+	addFailoverNode(
+		t,
+		env,
+		`{"type":"stub","server":"127.0.0.2","server_port":2}`,
+		"203.0.113.11",
+		func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+			secondCalls.Add(1)
+			return nil, errors.New("must not retry")
+		},
+	)
+	installStickyLease(t, env.router, "acct-local", firstHash, firstEntry.GetEgressIP())
+
+	result := prepareConnectTunnel(
+		context.Background(),
+		tunnelDeps{router: env.router, pool: env.pool, health: env.pool},
+		"plat",
+		"acct-local",
+		"example.com:443",
+	)
+	if result.proxyErr != ErrLocalResourceExhausted {
+		t.Fatalf("proxyErr = %v, want ErrLocalResourceExhausted", result.proxyErr)
+	}
+	if secondCalls.Load() != 0 {
+		t.Fatalf("replacement dials = %d, want 0", secondCalls.Load())
+	}
+	if firstEntry.FailureCount.Load() != 0 {
+		t.Fatalf("failure count = %d, want 0", firstEntry.FailureCount.Load())
+	}
+	if stats := env.router.TargetEgressStats(); stats.FailoverAttempts != 0 {
+		t.Fatalf("failover attempts = %d, want 0", stats.FailoverAttempts)
+	}
 }
 
 var _ N.EarlyConn = (*connectTestEarlyConn)(nil)

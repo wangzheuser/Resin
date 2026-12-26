@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/Resinat/Resin/internal/netutil"
 	ws "github.com/sagernet/ws"
 )
 
@@ -44,6 +45,12 @@ func TestShouldRecordTargetEgressFailure(t *testing.T) {
 		detail := summarizeUpstreamError(err)
 		if detail.Kind == "" || shouldRecordTargetEgressFailure(detail) {
 			t.Fatalf("tunnel no-traffic error must be classified without opening a circuit: %+v", detail)
+		}
+	}
+	for _, err := range []error{netutil.ErrDialGateBusy, syscall.EADDRNOTAVAIL} {
+		detail := summarizeUpstreamError(err)
+		if detail.Kind != "local_resource_exhausted" || shouldRecordTargetEgressFailure(detail) {
+			t.Fatalf("local resource error must not open a target circuit: %+v", detail)
 		}
 	}
 }

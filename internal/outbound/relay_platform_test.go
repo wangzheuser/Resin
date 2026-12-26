@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Resinat/Resin/internal/config"
+	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
 	"github.com/sagernet/sing-box/adapter"
@@ -301,6 +302,70 @@ func TestPlatformRelayDialer_ContextCanceledStopsWithoutProbe(t *testing.T) {
 	}
 	if totalDials != 1 || probes != 0 {
 		t.Fatalf("dials = %d, probes = %d; want 1, 0", totalDials, probes)
+	}
+}
+
+func TestPlatformRelayDialer_LocalResourceExhaustionStopsWithoutProbe(t *testing.T) {
+	entries := make(map[node.Hash]*node.NodeEntry)
+	for i := 0; i < 2; i++ {
+		entry, outbound := newRelayCandidate(t, netip.AddrFrom4([4]byte{203, 0, 113, byte(i + 1)}).String(), 4500+i, string(rune('a'+i)))
+		outbound.dial = func(context.Context) (net.Conn, error) { return nil, netutil.ErrDialGateBusy }
+		entries[entry.Hash] = entry
+	}
+	pool := &relayTestPool{
+		entries:   entries,
+		platforms: map[string]*platform.Platform{"relay-id": buildRelayTestPlatform("relay-id", entries)},
+	}
+	probes := 0
+	dialer := newPlatformRelayDialer(
+		pool,
+		"relay-id",
+		func(*node.NodeEntry) (string, error) { return "", nil },
+		func(node.Hash) { probes++ },
+	)
+
+	_, err := dialer.DialContext(context.Background(), "tcp", M.ParseSocksaddr("198.51.100.10:443"))
+	if !errors.Is(err, netutil.ErrDialGateBusy) {
+		t.Fatalf("DialContext error = %v, want ErrDialGateBusy", err)
+	}
+	totalDials := int32(0)
+	for _, entry := range entries {
+		totalDials += (*entry.Outbound.Load()).(*relayTestOutbound).dials.Load()
+	}
+	if totalDials != 1 || probes != 0 {
+		t.Fatalf("dials = %d, probes = %d; want 1, 0", totalDials, probes)
+	}
+}
+
+func TestPlatformRelayDialer_RetryWaitsForDialToken(t *testing.T) {
+	gate := netutil.NewDialGate(netutil.DialGateConfig{RatePerSecond: 1, Burst: 1, WaitTimeout: 20 * time.Millisecond})
+	netutil.SetDefaultDialGate(gate)
+	t.Cleanup(func() { netutil.SetDefaultDialGate(nil) })
+	releaseToken, err := gate.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("reserve token: %v", err)
+	}
+	defer releaseToken()
+
+	entries := make(map[node.Hash]*node.NodeEntry)
+	firstEntry, firstOutbound := newRelayCandidate(t, "203.0.113.1", 4601, "first")
+	secondEntry, secondOutbound := newRelayCandidate(t, "203.0.113.2", 4602, "second")
+	firstOutbound.fail.Store(true)
+	secondOutbound.fail.Store(true)
+	entries[firstEntry.Hash] = firstEntry
+	entries[secondEntry.Hash] = secondEntry
+	pool := &relayTestPool{
+		entries:   entries,
+		platforms: map[string]*platform.Platform{"relay-id": buildRelayTestPlatform("relay-id", entries)},
+	}
+	dialer := newPlatformRelayDialer(pool, "relay-id", func(*node.NodeEntry) (string, error) { return "", nil }, nil)
+
+	_, err = dialer.DialContext(context.Background(), "tcp", M.ParseSocksaddr("198.51.100.10:443"))
+	if !errors.Is(err, netutil.ErrDialGateBusy) {
+		t.Fatalf("DialContext error = %v, want ErrDialGateBusy", err)
+	}
+	if firstOutbound.dials.Load()+secondOutbound.dials.Load() != 1 {
+		t.Fatalf("dials = %d/%d, want 1 total", firstOutbound.dials.Load(), secondOutbound.dials.Load())
 	}
 }
 
