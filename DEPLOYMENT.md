@@ -245,3 +245,13 @@ docker tag resin-local-rollback:resin-resource-optimization-20261210 resin:dev-6
 - US 发布前备份保留于 `/opt/docker_projects/Resin/backups/20261229T093521Z/wireguard-close/`，未删除。继续工作时本机到 ssh-manager 的远程执行工具不可用，系统 OpenSSH 也无法解析 ssh-manager 专用主机别名，因此未能复核该目录权限、文件 SHA-256 和 SQLite `quick_check`，也未能再次核对 US/US2 当前容器及其他容器身份。上述远端发布状态与真实请求结果来自本轮之前已取得的证据，不代表本次续核完成。
 - 本地续核时 6 次真实代理样本历史记录为 CONNECT 4/6、出口匹配租约 2/6；不与 US/US2 的 6/6 样本合并统计。当前本地 `/readyz=200` 与 US 发布时的全局 503 是不同实例和观测时点。
 - 配置检查入口为 `scripts/deploy-resin.sh config -q`，状态查询入口为 `scripts/deploy-resin.sh ps`。本次只发布应用镜像，没有主动修改持久配置或数据库结构。US 回滚镜像和本次数据库备份均保留；回滚前先停止 Resin、复核并备份当前数据库，再恢复原镜像及对应部署参数。
+
+## 2026-12-29 P0 拨号恢复与 WireGuard 资源优化发布
+
+- 源码提交 `1771211bb5e43009110ca04161e23a1ee6eec9eb`（`fix: 修复出站拨号闸门与探测熔断并优化 WireGuard 资源`），已推送 `origin/dev`。US2、US 按此顺序发布，使用固定标签 `resin:dev-1771211-amd64`，实际镜像均为 `sha256:4e79ef962c580494a533312803a70ba73297506ec79e3adeba9185f9793ef83b`；认证后的 system info 回读 `version=dev-1771211` 和完整源码提交。
+- 两台继续使用 `/opt/docker_projects/Resin/scripts/deploy-resin.sh`，项目和服务均为 `resin`，依次加载 `docker-compose.yml`、`docker-compose.target-egress.yml` 及原 `.env`；配置检查为 `scripts/deploy-resin.sh config -q`，状态查询为 `scripts/deploy-resin.sh ps`，重新发布为 `scripts/deploy-resin.sh up -d --no-deps --no-build --force-recreate resin`。保留原三个卷 `resin_resin_cache`、`resin_resin_state`、`resin_resin_log` 和 9200 端口，US2 仍绑定 `172.17.0.1:9200`，US 保留原绑定；本次没有数据库结构迁移。原会话记录发布时仅 Resin 容器变化，其他容器身份未变。
+- P0 实现后台拨号独立配额、本地资源错误不惩罚节点及延迟重试、超时拨号的有界回收与诊断指标，并修复 Hysteria/Hysteria2/TUIC 初始拨号和握手的 context。WireGuard 默认 batch 为 16、worker 为 2、缓存上限为 32。两台运行配置回读为 dial rate/burst/concurrency/background/wait `40/80/64/16/2s`、WireGuard 缓存 `32`。
+- 原会话已完成默认全量 1531 项、五标签定向 295 项、QUIC context 回归 4 项及 `go vet ./...`；本地 Docker 已重建验证。原会话发布验收 US、US2 各 6/6 次真实 HTTPS CONNECT 成功，出口均与租约一致。本次仅补部署与清理记录，没有修改程序源码或重复运行源码测试。
+- 续接复核（北京时间 21:55 至 22:00）：US2 容器 `b58c31154ddd`、US 容器 `9d554dfd49d1` 均 running/healthy、restart=0、OOM=false；healthz、全局 readyz、使用实际 `platform_id` 的 Default readyz 均为 200，Compose 配置检查通过。采样内存 US2 `190.9 MiB`、US `199.5 MiB`，CPU 分别 `0.88%`、`1.67%`；两台拨号闸门当前 orphaned=0、waiting=0、busy_total=0。自本次启动以来 panic/fatal/OOM/SQLite locked/LOCAL_RESOURCE_EXHAUSTED 日志计数均为 0。
+- 本次独立真实补验：US HTTPS CONNECT `2/2`、出口匹配 `2/2`；US2 HTTPS CONNECT `2/2`、出口匹配 `1/2`。US2 复现此前已知的 P1 出口记录一致性问题，不能将 P0 发布完成解释为该问题已解决；两批样本分别保留，不以原会话 6/6 覆盖本次错配。尚未完成 24 至 48 小时稳定性验收，既有非 lite gRPC/multiplex 残余路径未在本批修改。
+- 清理：原会话已删除两台 Resin 的全部历史及本次 `backups/` 内容、`incoming/` 镜像归档和旧 Resin 镜像标签；本次确认两个目录均为空、Resin 镜像仅保留当前固定标签。另核对并逐台删除 `/tmp/resin-0e266725-linux-amd64.tar`（各 `28,953,088` 字节），均为无打开文件描述符、无容器挂载引用的旧镜像归档，独立读取确认已移除。本节替代此前远端备份和旧镜像仍保留的描述；原数据卷继续保留。现在回退程序需要从旧提交重新构建或加载镜像并调整 Compose 镜像引用，已删除的历史数据库备份不能用于恢复。
