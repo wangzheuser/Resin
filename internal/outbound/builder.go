@@ -223,8 +223,7 @@ func (b *SingboxBuilder) Build(rawOptions json.RawMessage, relayPlatformIDs ...s
 		}
 	}
 	if wgStartup != nil {
-		// sing-box 1.12 queues TUN Up asynchronously. Its wake callback calls Up
-		// synchronously, so Close cannot race the initial Up in wireguard-go beta.7.
+		// Bring the device up before returning an outbound that can be dialed.
 		wgStartup.DeviceWake()
 	}
 	if err != nil {

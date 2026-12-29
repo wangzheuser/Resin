@@ -15,6 +15,7 @@ FROM ${DOCKER_MIRROR}/golang:1.25-alpine AS go-builder
 WORKDIR /src
 
 COPY go.mod go.sum ./
+COPY third_party/wireguard-go/go.mod ./third_party/wireguard-go/go.mod
 ARG GOPROXY=https://goproxy.cn,direct
 RUN GOPROXY="${GOPROXY}" go mod download
 
