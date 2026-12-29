@@ -16,7 +16,7 @@ func TestDebugRuntimeEndpoint(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"alloc_bytes", "heap_alloc_bytes", "heap_inuse_bytes", "heap_sys_bytes", "num_gc", "goroutines", "gomaxprocs"} {
+	for _, key := range []string{"alloc_bytes", "heap_alloc_bytes", "heap_inuse_bytes", "heap_sys_bytes", "num_gc", "goroutines", "gomaxprocs", "dial_gate"} {
 		if _, ok := got[key]; !ok {
 			t.Errorf("missing %q in %#v", key, got)
 		}

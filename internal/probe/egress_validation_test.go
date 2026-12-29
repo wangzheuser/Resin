@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/topology"
 )
@@ -38,6 +39,47 @@ func TestEgressInvalidTraceDoesNotRecoverNode(t *testing.T) {
 	}
 	if entry.IsCircuitOpen() || entry.FailureCount.Load() != 0 || !entry.HasLatency() || entry.GetEgressIP() == oldIP {
 		t.Fatal("valid trace did not recover node")
+	}
+}
+
+func TestEgressLocalResourceDoesNotPenalizeNodeOrExtendProbeInterval(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{
+		MaxLatencyTableEntries: 16,
+		MaxConsecutiveFailures: func() int { return 2 },
+	})
+	raw := []byte(`{"type":"egress-local-resource"}`)
+	hash := node.HashFromRawOptions(raw)
+	pool.AddNodeFromSub(hash, raw, "sub1")
+	entry, _ := pool.GetEntry(hash)
+	storeOutbound(entry)
+	oldIP := netip.MustParseAddr("203.0.113.7")
+	entry.SetEgressIP(oldIP)
+	pool.RecordResult(hash, true)
+
+	mgr := NewProbeManager(ProbeConfig{Pool: pool, Fetcher: func(node.Hash, string) ([]byte, time.Duration, error) {
+		return nil, 0, netutil.ErrDialGateBusy
+	}})
+	if _, stage, err := mgr.performEgressProbeContext(context.Background(), hash); err == nil || stage != egressProbeLocalResource {
+		t.Fatalf("local resource failure stage=%v err=%v", stage, err)
+	}
+	if entry.FailureCount.Load() != 0 || entry.IsCircuitOpen() || entry.GetEgressIP() != oldIP || entry.LastEgressUpdateAttempt.Load() != 0 {
+		t.Fatalf("local resource error mutated node: failures=%d circuit=%v ip=%s attempt=%d",
+			entry.FailureCount.Load(), entry.IsCircuitOpen(), entry.GetEgressIP(), entry.LastEgressUpdateAttempt.Load())
+	}
+	if !mgr.probeEgress(hash, entry) {
+		t.Fatal("egress probe did not report local resource deferral")
+	}
+	if got := mgr.failureReporter.Drain().buckets[probeFailureLocalResource].count; got != 1 {
+		t.Fatalf("local resource failure count: got %d, want 1", got)
+	}
+	if entry.FailureCount.Load() != 0 || entry.IsCircuitOpen() {
+		t.Fatal("local resource probe failure opened node circuit")
+	}
+	if !mgr.probeLatency(hash, entry, "https://example.com/generate_204") {
+		t.Fatal("latency probe did not report local resource deferral")
+	}
+	if entry.LastLatencyProbeAttempt.Load() != 0 || entry.FailureCount.Load() != 0 {
+		t.Fatal("local resource latency failure mutated probe timestamps or health")
 	}
 }
 

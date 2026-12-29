@@ -176,6 +176,11 @@ func (b *SingboxBuilder) Build(rawOptions json.RawMessage, relayPlatformIDs ...s
 	if err := sJson.UnmarshalContext(b.ctx, rawOptions, &outboundConfig); err != nil {
 		return nil, fmt.Errorf("parse outbound options: %w", err)
 	}
+	if wgOptions, ok := outboundConfig.Options.(*option.LegacyWireGuardOutboundOptions); ok && wgOptions.Workers == 0 {
+		// A large node pool can hold many WireGuard devices at once. Two workers
+		// avoid multiplying NumCPU-sized crypto and handshake pools per device.
+		wgOptions.Workers = 2
+	}
 	logger := b.logFactory.NewLogger("outbound/" + outboundConfig.Type)
 	if normalizeTLSFingerprint(outboundConfig.Options) {
 		stdlog.Printf("[outbound] unsupported uTLS fingerprint; using standard TLS node=%s", node.HashFromRawOptions(originalNodeOptions).Hex())

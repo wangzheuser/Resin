@@ -16,6 +16,7 @@ WORKDIR /src
 
 COPY go.mod go.sum ./
 COPY third_party/wireguard-go/go.mod ./third_party/wireguard-go/go.mod
+COPY third_party/sing-quic/go.mod ./third_party/sing-quic/go.mod
 ARG GOPROXY=https://goproxy.cn,direct
 RUN GOPROXY="${GOPROXY}" go mod download
 

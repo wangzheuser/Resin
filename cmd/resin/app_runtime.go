@@ -61,10 +61,12 @@ func run() error {
 		startupWarnf("%s", warning)
 	}
 	netutil.SetDefaultDialGate(netutil.NewDialGate(netutil.DialGateConfig{
-		RatePerSecond: float64(envCfg.OutboundDialRate),
-		Burst:         envCfg.OutboundDialBurst,
-		Concurrency:   envCfg.OutboundDialConcurrency,
-		WaitTimeout:   envCfg.OutboundDialWaitTimeout,
+		RatePerSecond:         float64(envCfg.OutboundDialRate),
+		Burst:                 envCfg.OutboundDialBurst,
+		Concurrency:           envCfg.OutboundDialConcurrency,
+		BackgroundConcurrency: envCfg.OutboundDialBackgroundConcurrency,
+		OrphanReserve:         envCfg.OutboundDialConcurrency / 4,
+		WaitTimeout:           envCfg.OutboundDialWaitTimeout,
 	}))
 
 	engine, dbCloser, err := state.PersistenceBootstrap(envCfg.StateDir, envCfg.CacheDir)

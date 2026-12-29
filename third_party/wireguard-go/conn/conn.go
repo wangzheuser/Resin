@@ -16,7 +16,9 @@ import (
 )
 
 const (
-	IdealBatchSize = 128 // maximum number of packets handled per read and write
+	// Resin keeps many short-lived outbound devices. A smaller receive/transmit
+	// batch cuts each device's retained packet buffers while preserving batching.
+	IdealBatchSize = 16
 )
 
 // A ReceiveFunc receives at least one packet from the network and writes them

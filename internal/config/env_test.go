@@ -74,6 +74,8 @@ func TestLoadEnvConfig_Defaults(t *testing.T) {
 	assertEqual(t, "ProxyTransportMaxIdleConnsPerHost", cfg.ProxyTransportMaxIdleConnsPerHost, 16)
 	assertEqual(t, "ProxyTransportIdleConnTimeout", cfg.ProxyTransportIdleConnTimeout, 60*time.Second)
 	assertEqual(t, "ProxyTransportMaxTransports", cfg.ProxyTransportMaxTransports, 256)
+	assertEqual(t, "OutboundDialBackgroundConcurrency", cfg.OutboundDialBackgroundConcurrency, 16)
+	assertEqual(t, "OutboundCacheMaxWireGuardEntries", cfg.OutboundCacheMaxWireGuardEntries, 32)
 	assertEqual(t, "ProxyBypassRulesLength", len(cfg.ProxyBypassRules), 0)
 
 	// Request log
@@ -119,6 +121,9 @@ func TestLoadEnvConfig_EnvOverrides(t *testing.T) {
 	envs["RESIN_PROXY_TRANSPORT_MAX_IDLE_CONNS_PER_HOST"] = "128"
 	envs["RESIN_PROXY_TRANSPORT_IDLE_CONN_TIMEOUT"] = "2m"
 	envs["RESIN_PROXY_TRANSPORT_MAX_NODES"] = "512"
+	envs["RESIN_OUTBOUND_DIAL_CONCURRENCY"] = "64"
+	envs["RESIN_OUTBOUND_DIAL_BACKGROUND_CONCURRENCY"] = "8"
+	envs["RESIN_OUTBOUND_CACHE_MAX_WIREGUARD_ENTRIES"] = "4"
 	envs["RESIN_PROXY_BYPASS"] = "localhost;127.*; 192.168.*\n<local>,10.0.0.0/8"
 	envs["RESIN_REQUEST_LOG_QUEUE_FLUSH_INTERVAL"] = "10m"
 	setEnvs(t, envs)
@@ -163,6 +168,8 @@ func TestLoadEnvConfig_EnvOverrides(t *testing.T) {
 	assertEqual(t, "ProxyTransportMaxIdleConnsPerHost", cfg.ProxyTransportMaxIdleConnsPerHost, 128)
 	assertEqual(t, "ProxyTransportIdleConnTimeout", cfg.ProxyTransportIdleConnTimeout, 2*time.Minute)
 	assertEqual(t, "ProxyTransportMaxTransports", cfg.ProxyTransportMaxTransports, 512)
+	assertEqual(t, "OutboundDialBackgroundConcurrency", cfg.OutboundDialBackgroundConcurrency, 8)
+	assertEqual(t, "OutboundCacheMaxWireGuardEntries", cfg.OutboundCacheMaxWireGuardEntries, 4)
 	assertEqual(t, "ProxyBypassRulesLength", len(cfg.ProxyBypassRules), 5)
 	assertEqual(t, "ProxyBypassRules[0]", cfg.ProxyBypassRules[0], "localhost")
 	assertEqual(t, "ProxyBypassRules[1]", cfg.ProxyBypassRules[1], "127.*")

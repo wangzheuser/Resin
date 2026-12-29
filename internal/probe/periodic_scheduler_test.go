@@ -232,3 +232,27 @@ func TestPeriodicEgressEarlyFailureSchedulesOverdueRetry(t *testing.T) {
 		t.Fatalf("early manual probe shifted deadline to %v", got)
 	}
 }
+
+func TestPeriodicProbeLocalResourceRetryUsesShortDelay(t *testing.T) {
+	pool, hashes := fairnessPool(t, 1)
+	pool.RecordResult(hashes[0], true)
+	mgr := NewProbeManager(ProbeConfig{Pool: pool})
+	now := time.Now()
+	cfg := periodicProbeConfig{egressInterval: 24 * time.Hour, latencyInterval: time.Hour}
+	mgr.periodicScheduler.prepareLocked(pool, now, cfg)
+
+	mgr.retryPeriodicProbe(hashes[0], probeTaskKindEgress)
+	state := mgr.periodicScheduler.nodes[hashes[0]]
+	if state == nil || state.egress.queue != mgr.periodicScheduler.egressScheduled[0] {
+		t.Fatalf("local resource egress probe was not scheduled for retry: hasConfig=%v circuit=%v queue=%p scheduled=%p ready=%p state=%+v",
+			mgr.periodicScheduler.hasConfig, state.circuitOpen, state.egress.queue, mgr.periodicScheduler.egressScheduled[0], mgr.periodicScheduler.egressReady[0], state)
+	}
+	if delay := time.Until(state.egress.deadline); delay < 15*time.Second || delay > 25*time.Second {
+		t.Fatalf("local resource retry delay = %v, want about %v", delay, periodicRetryDelay)
+	}
+
+	mgr.retryPeriodicProbe(hashes[0], probeTaskKindLatency)
+	if state.latency.queue != mgr.periodicScheduler.latencyScheduled {
+		t.Fatalf("local resource latency probe was not scheduled for retry: %+v", state.latency)
+	}
+}

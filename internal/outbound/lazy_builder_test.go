@@ -356,6 +356,39 @@ func TestCachedBuilderCapsBuildConcurrency(t *testing.T) {
 	}
 }
 
+func TestCachedBuilderCapsWireGuardEntries(t *testing.T) {
+	builder := &lazyTestBuilder{}
+	cache := NewCachedBuilder(builder, CacheConfig{
+		MaxEntries:          64,
+		MaxWireGuardEntries: 2,
+		IdleTimeout:         time.Hour,
+	})
+	defer cache.Close()
+
+	for i := range 5 {
+		raw := json.RawMessage(fmt.Sprintf(`{"type":"wireguard","tag":"wg-%d","server":"127.0.0.1","server_port":%d}`, i, 50000+i))
+		ob, err := cache.Build(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := dialLazyTest(t, ob)
+		_ = conn.Close()
+	}
+	waitForLazyTest(t, func() bool {
+		snapshot := cache.Snapshot()
+		return snapshot.Size == 2 && snapshot.HeavySize == 2
+	})
+	closed := 0
+	for i := range 5 {
+		if builder.outboundAt(i).closed.Load() == 1 {
+			closed++
+		}
+	}
+	if closed != 3 {
+		t.Fatalf("evicted WireGuard instances = %d, want 3", closed)
+	}
+}
+
 func TestCachedBuilderPanicCanRetry(t *testing.T) {
 	builder := &lazyTestBuilder{panicAt: 1}
 	cache := NewCachedBuilder(builder, CacheConfig{MaxEntries: 4})

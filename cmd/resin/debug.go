@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"runtime"
+
+	"github.com/Resinat/Resin/internal/netutil"
 )
 
 func newDebugMux() *http.ServeMux {
@@ -25,14 +27,15 @@ func newDebugMux() *http.ServeMux {
 		runtime.ReadMemStats(&mem)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(struct {
-			Alloc      uint64 `json:"alloc_bytes"`
-			HeapAlloc  uint64 `json:"heap_alloc_bytes"`
-			HeapInuse  uint64 `json:"heap_inuse_bytes"`
-			HeapSys    uint64 `json:"heap_sys_bytes"`
-			NumGC      uint32 `json:"num_gc"`
-			Goroutines int    `json:"goroutines"`
-			GOMAXPROCS int    `json:"gomaxprocs"`
-		}{mem.Alloc, mem.HeapAlloc, mem.HeapInuse, mem.HeapSys, mem.NumGC, runtime.NumGoroutine(), runtime.GOMAXPROCS(0)})
+			Alloc      uint64                `json:"alloc_bytes"`
+			HeapAlloc  uint64                `json:"heap_alloc_bytes"`
+			HeapInuse  uint64                `json:"heap_inuse_bytes"`
+			HeapSys    uint64                `json:"heap_sys_bytes"`
+			NumGC      uint32                `json:"num_gc"`
+			Goroutines int                   `json:"goroutines"`
+			GOMAXPROCS int                   `json:"gomaxprocs"`
+			DialGate   netutil.DialGateStats `json:"dial_gate"`
+		}{mem.Alloc, mem.HeapAlloc, mem.HeapInuse, mem.HeapSys, mem.NumGC, runtime.NumGoroutine(), runtime.GOMAXPROCS(0), netutil.DefaultDialGateSnapshot()})
 	})
 	return mux
 }

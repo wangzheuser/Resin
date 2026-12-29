@@ -35,6 +35,7 @@ type EnvConfig struct {
 	MaxLatencyTableEntries                          int
 	ProbeConcurrency                                int
 	OutboundCacheMaxEntries                         int
+	OutboundCacheMaxWireGuardEntries                int
 	OutboundBuildConcurrency                        int
 	OutboundCacheIdleTimeout                        time.Duration
 	GeoIPUpdateSchedule                             string
@@ -63,6 +64,7 @@ type EnvConfig struct {
 	OutboundDialRate                                int
 	OutboundDialBurst                               int
 	OutboundDialConcurrency                         int
+	OutboundDialBackgroundConcurrency               int
 	OutboundDialWaitTimeout                         time.Duration
 
 	// Request log
@@ -120,6 +122,7 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	cfg.MaxLatencyTableEntries = envInt("RESIN_MAX_LATENCY_TABLE_ENTRIES", 12, &errs)
 	cfg.ProbeConcurrency = envInt("RESIN_PROBE_CONCURRENCY", 16, &errs)
 	cfg.OutboundCacheMaxEntries = envInt("RESIN_OUTBOUND_CACHE_MAX_ENTRIES", 512, &errs)
+	cfg.OutboundCacheMaxWireGuardEntries = envInt("RESIN_OUTBOUND_CACHE_MAX_WIREGUARD_ENTRIES", 0, &errs)
 	cfg.OutboundBuildConcurrency = envInt("RESIN_OUTBOUND_BUILD_CONCURRENCY", 4, &errs)
 	cfg.OutboundCacheIdleTimeout = envDuration("RESIN_OUTBOUND_CACHE_IDLE_TIMEOUT", 5*time.Minute, &errs)
 	cfg.GeoIPUpdateSchedule = envStr("RESIN_GEOIP_UPDATE_SCHEDULE", "0 7 * * *")
@@ -169,6 +172,7 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	cfg.OutboundDialRate = envInt("RESIN_OUTBOUND_DIAL_RATE", 40, &errs)
 	cfg.OutboundDialBurst = envInt("RESIN_OUTBOUND_DIAL_BURST", 80, &errs)
 	cfg.OutboundDialConcurrency = envInt("RESIN_OUTBOUND_DIAL_CONCURRENCY", 64, &errs)
+	cfg.OutboundDialBackgroundConcurrency = envInt("RESIN_OUTBOUND_DIAL_BACKGROUND_CONCURRENCY", 0, &errs)
 	cfg.OutboundDialWaitTimeout = envDuration("RESIN_OUTBOUND_DIAL_WAIT_TIMEOUT", 2*time.Second, &errs)
 
 	// --- Request log ---
@@ -267,6 +271,12 @@ func LoadEnvConfig() (*EnvConfig, error) {
 		}
 	}
 	validatePositive("RESIN_OUTBOUND_CACHE_MAX_ENTRIES", cfg.OutboundCacheMaxEntries, &errs)
+	if cfg.OutboundCacheMaxWireGuardEntries == 0 {
+		cfg.OutboundCacheMaxWireGuardEntries = max(1, cfg.OutboundCacheMaxEntries/16)
+	}
+	if cfg.OutboundCacheMaxWireGuardEntries < 1 || cfg.OutboundCacheMaxWireGuardEntries > cfg.OutboundCacheMaxEntries {
+		errs = append(errs, "RESIN_OUTBOUND_CACHE_MAX_WIREGUARD_ENTRIES must be between 1 and RESIN_OUTBOUND_CACHE_MAX_ENTRIES")
+	}
 	validatePositive("RESIN_OUTBOUND_BUILD_CONCURRENCY", cfg.OutboundBuildConcurrency, &errs)
 	if cfg.OutboundCacheMaxEntries > 100000 || cfg.OutboundBuildConcurrency > 128 {
 		errs = append(errs, "outbound cache entries must be <= 100000 and build concurrency <= 128")
@@ -385,6 +395,13 @@ func LoadEnvConfig() (*EnvConfig, error) {
 	validatePositive("RESIN_OUTBOUND_DIAL_RATE", cfg.OutboundDialRate, &errs)
 	validatePositive("RESIN_OUTBOUND_DIAL_BURST", cfg.OutboundDialBurst, &errs)
 	validatePositive("RESIN_OUTBOUND_DIAL_CONCURRENCY", cfg.OutboundDialConcurrency, &errs)
+	if cfg.OutboundDialBackgroundConcurrency == 0 {
+		cfg.OutboundDialBackgroundConcurrency = max(1, cfg.OutboundDialConcurrency/4)
+	}
+	maxBackgroundConcurrency := max(1, cfg.OutboundDialConcurrency/4)
+	if cfg.OutboundDialBackgroundConcurrency < 1 || cfg.OutboundDialBackgroundConcurrency > maxBackgroundConcurrency {
+		errs = append(errs, "RESIN_OUTBOUND_DIAL_BACKGROUND_CONCURRENCY must be between 1 and one quarter of RESIN_OUTBOUND_DIAL_CONCURRENCY")
+	}
 	if cfg.OutboundDialRate > 100000 || cfg.OutboundDialBurst > 100000 || cfg.OutboundDialConcurrency > 100000 {
 		errs = append(errs, "outbound dial limits must be <= 100000")
 	}

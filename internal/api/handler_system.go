@@ -43,7 +43,9 @@ type systemEnvConfigResponse struct {
 	OutboundDialRate                                int             `json:"outbound_dial_rate"`
 	OutboundDialBurst                               int             `json:"outbound_dial_burst"`
 	OutboundDialConcurrency                         int             `json:"outbound_dial_concurrency"`
+	OutboundDialBackgroundConcurrency               int             `json:"outbound_dial_background_concurrency"`
 	OutboundDialWaitTimeout                         config.Duration `json:"outbound_dial_wait_timeout"`
+	OutboundCacheMaxWireGuardEntries                int             `json:"outbound_cache_max_wireguard_entries"`
 	ProxyBypassRules                                []string        `json:"proxy_bypass_rules"`
 	RequestLogQueueSize                             int             `json:"request_log_queue_size"`
 	RequestLogQueueFlushBatchSize                   int             `json:"request_log_queue_flush_batch_size"`
@@ -168,7 +170,9 @@ func systemEnvConfigSnapshot(envCfg *config.EnvConfig, requestLogServices ...*re
 		OutboundDialRate:                                envCfg.OutboundDialRate,
 		OutboundDialBurst:                               envCfg.OutboundDialBurst,
 		OutboundDialConcurrency:                         envCfg.OutboundDialConcurrency,
+		OutboundDialBackgroundConcurrency:               envCfg.OutboundDialBackgroundConcurrency,
 		OutboundDialWaitTimeout:                         config.Duration(envCfg.OutboundDialWaitTimeout),
+		OutboundCacheMaxWireGuardEntries:                envCfg.OutboundCacheMaxWireGuardEntries,
 		ProxyBypassRules:                                append([]string(nil), envCfg.ProxyBypassRules...),
 		RequestLogQueueSize:                             envCfg.RequestLogQueueSize,
 		RequestLogQueueFlushBatchSize:                   envCfg.RequestLogQueueFlushBatchSize,

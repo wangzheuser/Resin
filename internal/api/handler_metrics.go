@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Resinat/Resin/internal/metrics"
+	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/routing"
 )
 
@@ -503,6 +504,7 @@ func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
 
 		response["tunnel_outcomes"] = mgr.TunnelOutcomes()
 		response["connect_phases"] = mgr.ConnectPhaseStats()
+		response["dial_gate"] = netutil.DefaultDialGateSnapshot()
 		if p, ok := mgr.LiveStats().(interface {
 			DialShadowStats() routing.DialShadowStats
 		}); ok {

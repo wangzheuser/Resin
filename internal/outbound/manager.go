@@ -177,6 +177,7 @@ func (m *OutboundManager) FetchWithUserAgent(
 	if outboundPtr == nil {
 		return nil, 0, ErrOutboundNotReady
 	}
+	ctx = netutil.WithBackgroundDial(ctx)
 	return netutil.HTTPGetViaOutbound(ctx, *outboundPtr, url, netutil.OutboundHTTPOptions{
 		RequireStatusOK: true,
 		UserAgent:       userAgent,

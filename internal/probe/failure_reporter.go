@@ -15,6 +15,7 @@ const (
 	probeFailureEgressFetch probeFailureKind = iota
 	probeFailureEgressParse
 	probeFailureLatency
+	probeFailureLocalResource
 	probeFailureKindCount
 )
 

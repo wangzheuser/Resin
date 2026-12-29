@@ -157,3 +157,70 @@ func TestDialWithSetupRejectsExpiredAndNilConnections(t *testing.T) {
 		t.Fatal("nil successful connection was accepted")
 	}
 }
+
+func TestDialWithSetupOrphanReserveKeepsPhysicalCapBounded(t *testing.T) {
+	gate := NewDialGate(DialGateConfig{
+		Concurrency:   4,
+		OrphanReserve: 2,
+		WaitTimeout:   20 * time.Millisecond,
+	})
+	SetDefaultDialGate(gate)
+	t.Cleanup(func() { SetDefaultDialGate(nil) })
+
+	started := make(chan struct{}, 2)
+	releaseDial := make(chan struct{})
+	for range 2 {
+		setup, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		_, err := DialWithSetup(setup, func(context.Context) (net.Conn, error) {
+			started <- struct{}{}
+			<-releaseDial
+			return nil, errors.New("late dial")
+		})
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("timed out setup error = %v", err)
+		}
+	}
+	<-started
+	<-started
+	if stats := gate.Snapshot(); stats.Active != 2 || stats.Orphaned != 2 || stats.LogicalActive != 0 {
+		t.Fatalf("orphaned gate stats = %+v", stats)
+	}
+
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	stream, err := DialWithSetup(context.Background(), func(context.Context) (net.Conn, error) {
+		return conn, nil
+	})
+	if err != nil {
+		t.Fatalf("replacement dial with orphan reserve: %v", err)
+	}
+	_ = stream.Close()
+	deadline := time.Now().Add(time.Second)
+	for {
+		stats := gate.Snapshot()
+		if stats.Active > 4 {
+			t.Fatalf("gate exceeded bounded physical permits: %+v", stats)
+		}
+		if stats.Active == 2 && stats.Orphaned == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("replacement dial did not release its permit: %+v", stats)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	close(releaseDial)
+	deadline = time.Now().Add(time.Second)
+	for {
+		stats := gate.Snapshot()
+		if stats.Active == 0 && stats.Orphaned == 0 && stats.LogicalActive == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("late dial cleanup did not release permits: %+v", stats)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

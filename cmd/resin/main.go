@@ -289,9 +289,10 @@ func newTopologyRuntime(
 		return nil, fmt.Errorf("singbox builder: %w", err)
 	}
 	cachedBuilder := outbound.NewCachedBuilder(outbound.NewHybridBuilder(singboxBuilder), outbound.CacheConfig{
-		MaxEntries:       envCfg.OutboundCacheMaxEntries,
-		BuildConcurrency: envCfg.OutboundBuildConcurrency,
-		IdleTimeout:      envCfg.OutboundCacheIdleTimeout,
+		MaxEntries:          envCfg.OutboundCacheMaxEntries,
+		MaxWireGuardEntries: envCfg.OutboundCacheMaxWireGuardEntries,
+		BuildConcurrency:    envCfg.OutboundBuildConcurrency,
+		IdleTimeout:         envCfg.OutboundCacheIdleTimeout,
 	})
 	outboundMgr := outbound.NewOutboundManager(pool, cachedBuilder, relayPlatformResolver)
 

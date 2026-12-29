@@ -277,6 +277,7 @@ const (
 	egressProbeNoError egressProbeErrorStage = iota
 	egressProbeFetchError
 	egressProbeParseError
+	egressProbeLocalResource
 )
 
 // NewProbeManager creates a new ProbeManager.
@@ -379,18 +380,21 @@ func (m *ProbeManager) flushFailureSummary() {
 	egressFetch := snapshot.buckets[probeFailureEgressFetch]
 	egressParse := snapshot.buckets[probeFailureEgressParse]
 	latency := snapshot.buckets[probeFailureLatency]
+	localResource := snapshot.buckets[probeFailureLocalResource]
 	log.Printf(
-		"[probe] failure summary interval=%s egress_fetch=%d egress_parse=%d latency=%d "+
+		"[probe] failure summary interval=%s egress_fetch=%d egress_parse=%d latency=%d local_resource=%d "+
 			"periodic_queue_dropped_egress=%d periodic_queue_dropped_latency=%d "+
 			"periodic_queue_full_egress=%d periodic_queue_full_latency=%d "+
 			"periodic_duplicate_egress=%d periodic_duplicate_latency=%d "+
 			"egress_fetch_sample_node=%s egress_fetch_sample=%q "+
 			"egress_parse_sample_node=%s egress_parse_sample=%q "+
-			"latency_sample_node=%s latency_sample=%q",
+			"latency_sample_node=%s latency_sample=%q "+
+			"local_resource_sample_node=%s local_resource_sample=%q",
 		probeFailureInterval,
 		egressFetch.count,
 		egressParse.count,
 		latency.count,
+		localResource.count,
 		periodicQueueDroppedEgress,
 		periodicQueueDroppedLatency,
 		periodicQueueFullEgress,
@@ -403,6 +407,8 @@ func (m *ProbeManager) flushFailureSummary() {
 		egressParse.sampleError,
 		latency.sampleNode,
 		latency.sampleError,
+		localResource.sampleNode,
+		localResource.sampleError,
 	)
 }
 
@@ -426,6 +432,7 @@ func (m *ProbeManager) Stop() {
 }
 
 func (m *ProbeManager) fetch(ctx context.Context, entry *node.NodeEntry, url string) ([]byte, time.Duration, error) {
+	ctx = netutil.WithBackgroundDial(ctx)
 	if m.entryContextFetcher != nil {
 		return m.entryContextFetcher(ctx, entry, url)
 	}
@@ -483,7 +490,13 @@ func (m *ProbeManager) probeEgressSync(ctx context.Context, hash node.Hash) (*Eg
 	if !m.waitForProbeStartContext(ctx) {
 		return nil, context.Canceled
 	}
-	defer m.refreshPeriodicNode(hash)
+	retryLocal := false
+	defer func() {
+		m.refreshPeriodicNode(hash)
+		if retryLocal {
+			m.retryPeriodicProbe(hash, probeTaskKindEgress)
+		}
+	}()
 
 	// Record synchronous probe attempts for metrics parity with async paths.
 	if m.onProbeEvent != nil {
@@ -492,6 +505,10 @@ func (m *ProbeManager) probeEgressSync(ctx context.Context, hash node.Hash) (*Eg
 
 	ip, stage, err := m.performEgressProbeForEntry(ctx, entry)
 	if err != nil {
+		if stage == egressProbeLocalResource {
+			retryLocal = true
+			return nil, fmt.Errorf("egress probe deferred: %w", err)
+		}
 		if stage == egressProbeParseError {
 			return nil, fmt.Errorf("parse egress IP: %w", err)
 		}
@@ -538,7 +555,13 @@ func (m *ProbeManager) ProbeLatencySync(hash node.Hash) (*LatencyProbeResult, er
 	if !m.waitForProbeStart() {
 		return nil, fmt.Errorf("probe manager stopped")
 	}
-	defer m.refreshPeriodicNode(hash)
+	retryLocal := false
+	defer func() {
+		m.refreshPeriodicNode(hash)
+		if retryLocal {
+			m.retryPeriodicProbe(hash, probeTaskKindLatency)
+		}
+	}()
 
 	testURL := m.currentLatencyTestURL()
 	domain := netutil.ExtractDomain(testURL)
@@ -549,6 +572,10 @@ func (m *ProbeManager) ProbeLatencySync(hash node.Hash) (*LatencyProbeResult, er
 	}
 
 	if err := m.performLatencyProbe(entry, testURL); err != nil {
+		if netutil.IsLocalResourceExhausted(err) {
+			retryLocal = true
+			return nil, fmt.Errorf("latency probe deferred: %w", err)
+		}
 		return nil, fmt.Errorf("latency probe failed: %w", err)
 	}
 
@@ -623,6 +650,28 @@ func (m *ProbeManager) refreshPeriodicNode(hash node.Hash) {
 	force := state.gated
 	state.gated = false
 	s.updateNodeLocked(state, time.Now(), force)
+}
+
+func (m *ProbeManager) retryPeriodicProbe(hash node.Hash, kind probeTaskKind) {
+	if m.pool == nil || m.periodicScheduler == nil {
+		return
+	}
+	s := m.periodicScheduler
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasConfig {
+		return
+	}
+	state := s.nodes[hash]
+	if state == nil {
+		return
+	}
+	now := time.Now()
+	if kind == probeTaskKindEgress {
+		s.retryEgressLocked(state, now)
+		return
+	}
+	s.retryLatencyLocked(state, now)
 }
 
 // scanEgress drains due egress entries from the indexed deadline heaps.
@@ -794,30 +843,35 @@ func (m *ProbeManager) runProbeWorker() {
 			continue
 		}
 
-		m.executeTask(task)
+		localResource := m.executeTask(task)
 		m.finishTask(task.key, state)
 		m.refreshPeriodicNode(task.key.hash)
+		if localResource {
+			m.retryPeriodicProbe(task.key.hash, task.key.kind)
+		}
 	}
 }
 
-func (m *ProbeManager) executeTask(task probeTask) {
+func (m *ProbeManager) executeTask(task probeTask) bool {
 	entry, ok := m.pool.GetEntry(task.key.hash)
 	if !ok || entry.Outbound.Load() == nil {
-		return
+		return false
 	}
 	if entry.IsDisabledBySubscriptions(m.pool.MakeSubLookup()) {
-		return
+		return false
 	}
 	if !m.waitForProbeStart() {
-		return
+		return false
 	}
 
+	localResource := false
 	switch task.key.kind {
 	case probeTaskKindEgress:
-		m.probeEgress(task.key.hash, entry)
+		localResource = m.probeEgress(task.key.hash, entry)
 	case probeTaskKindLatency:
-		m.probeLatency(task.key.hash, entry, m.currentLatencyTestURL())
+		localResource = m.probeLatency(task.key.hash, entry, m.currentLatencyTestURL())
 	}
+	return localResource
 }
 
 // waitForProbeStart reserves the next probe start slot for async and sync
@@ -1068,13 +1122,13 @@ func (m *ProbeManager) isLatencyProbeDue(
 
 // probeEgress performs a single egress probe against a node via Cloudflare trace.
 // Writes back: RecordResult, RecordLatency (cloudflare.com), UpdateNodeEgressIP.
-func (m *ProbeManager) probeEgress(hash node.Hash, entry *node.NodeEntry) {
+func (m *ProbeManager) probeEgress(hash node.Hash, entry *node.NodeEntry) bool {
 	if m.fetcher == nil && m.contextFetcher == nil && m.entryContextFetcher == nil {
-		return
+		return false
 	}
 
 	if entry.Outbound.Load() == nil {
-		return
+		return false
 	}
 
 	// Always record the probe attempt (success or failure).
@@ -1084,24 +1138,29 @@ func (m *ProbeManager) probeEgress(hash node.Hash, entry *node.NodeEntry) {
 
 	_, stage, err := m.performEgressProbeForEntry(m.probeContext(), entry)
 	if err != nil {
+		if stage == egressProbeLocalResource {
+			m.failureReporter.Record(probeFailureLocalResource, hash, err)
+			return true
+		}
 		if stage == egressProbeParseError {
 			m.failureReporter.Record(probeFailureEgressParse, hash, err)
-			return
+			return false
 		}
 		m.failureReporter.Record(probeFailureEgressFetch, hash, err)
-		return
+		return false
 	}
+	return false
 }
 
 // probeLatency performs a latency probe against a node using the configured test URL.
 // Writes back: RecordResult, RecordLatency.
-func (m *ProbeManager) probeLatency(hash node.Hash, entry *node.NodeEntry, testURL string) {
+func (m *ProbeManager) probeLatency(hash node.Hash, entry *node.NodeEntry, testURL string) bool {
 	if m.fetcher == nil && m.contextFetcher == nil && m.entryContextFetcher == nil {
-		return
+		return false
 	}
 
 	if entry.Outbound.Load() == nil {
-		return
+		return false
 	}
 
 	// Always record the probe attempt (success or failure).
@@ -1110,12 +1169,18 @@ func (m *ProbeManager) probeLatency(hash node.Hash, entry *node.NodeEntry, testU
 	}
 
 	if err := m.performLatencyProbe(entry, testURL); err != nil {
+		if netutil.IsLocalResourceExhausted(err) {
+			m.failureReporter.Record(probeFailureLocalResource, hash, err)
+			return true
+		}
 		m.failureReporter.Record(probeFailureLatency, hash, err)
-		return
+		return false
 	}
+	return false
 }
 
 func ObserveEgress(ctx context.Context, entry *node.NodeEntry, timeout time.Duration) (netip.Addr, error) {
+	ctx = netutil.WithBackgroundDial(ctx)
 	return observeEgress(ctx, entry, timeout, egressTraceURL)
 }
 
@@ -1168,6 +1233,9 @@ func (m *ProbeManager) performEgressProbeForEntry(ctx context.Context, entry *no
 		return netip.Addr{}, egressProbeFetchError, fmt.Errorf("node changed before probe")
 	}
 	body, latency, err := m.fetch(ctx, entry, egressTraceURL)
+	if err != nil && netutil.IsLocalResourceExhausted(err) {
+		return netip.Addr{}, egressProbeLocalResource, err
+	}
 	// User cancellation/shutdown is not evidence of a broken node.
 	if ctx.Err() != nil {
 		return netip.Addr{}, egressProbeFetchError, ctx.Err()
@@ -1218,6 +1286,9 @@ func (m *ProbeManager) performLatencyProbe(entry *node.NodeEntry, testURL string
 	}
 	domain := netutil.ExtractDomain(testURL)
 	_, latency, err := m.fetch(ctx, entry, testURL)
+	if err != nil && netutil.IsLocalResourceExhausted(err) {
+		return err
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

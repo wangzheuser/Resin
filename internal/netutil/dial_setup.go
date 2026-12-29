@@ -12,7 +12,7 @@ func DialWithSetup(setup context.Context, dial func(context.Context) (net.Conn, 
 	if err := setup.Err(); err != nil {
 		return nil, err
 	}
-	releaseGate, gateErr := acquireDefaultDialSlot(setup)
+	permit, gateErr := acquireDefaultDialSlot(setup)
 	if gateErr != nil {
 		return nil, gateErr
 	}
@@ -26,7 +26,7 @@ func DialWithSetup(setup context.Context, dial func(context.Context) (net.Conn, 
 	// Some protocol handshakes ignore cancellation; reclaim their late connection.
 	// shortcut: late cleanup needs a returning dialer; fix protocol cancellation for unbounded custom dialers.
 	go func() {
-		defer releaseGate()
+		defer permit.Release()
 		var conn net.Conn
 		err := lifetime.Err()
 		if err == nil {
@@ -46,7 +46,9 @@ func DialWithSetup(setup context.Context, dial func(context.Context) (net.Conn, 
 	select {
 	case result := <-results:
 		conn, err = result.conn, result.err
+		permit.FinishSetup()
 	case <-setup.Done():
+		permit.Abandon()
 		stop()
 		cancel()
 		return nil, setup.Err()

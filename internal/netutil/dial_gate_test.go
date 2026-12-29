@@ -100,3 +100,56 @@ func TestDialGateAcquireRespectsContext(t *testing.T) {
 		t.Fatalf("canceled acquire error = %v, want context.Canceled", err)
 	}
 }
+
+func TestDialGateBackgroundQuotaLeavesForegroundCapacity(t *testing.T) {
+	gate := NewDialGate(DialGateConfig{
+		Concurrency:           2,
+		BackgroundConcurrency: 1,
+		WaitTimeout:           20 * time.Millisecond,
+	})
+	releaseBackground, err := gate.Acquire(WithBackgroundDial(context.Background()))
+	if err != nil {
+		t.Fatalf("first background acquire: %v", err)
+	}
+	defer releaseBackground()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := gate.Acquire(WithBackgroundDial(ctx)); !errors.Is(err, ErrDialGateBusy) {
+		t.Fatalf("second background acquire = %v, want ErrDialGateBusy", err)
+	}
+	// A background slot must leave the remaining shared capacity available to
+	// foreground traffic even while background work is saturated.
+	releaseForeground, err := gate.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("foreground acquire: %v", err)
+	}
+	stats := gate.Snapshot()
+	if stats.Active != 2 || stats.BackgroundActive != 1 || stats.BusyTotal != 1 {
+		t.Fatalf("gate stats = %+v", stats)
+	}
+	releaseForeground()
+	releaseBackground()
+	stats = gate.Snapshot()
+	if stats.Active != 0 || stats.BackgroundActive != 0 {
+		t.Fatalf("released gate stats = %+v", stats)
+	}
+}
+
+func TestDialGateReleaseIsIdempotent(t *testing.T) {
+	gate := NewDialGate(DialGateConfig{Concurrency: 1})
+	release, err := gate.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	release()
+	if stats := gate.Snapshot(); stats.Active != 0 {
+		t.Fatalf("double release changed active count: %+v", stats)
+	}
+	releaseAgain, err := gate.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("slot unavailable after double release: %v", err)
+	}
+	releaseAgain()
+}

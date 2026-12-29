@@ -27,23 +27,26 @@ var ErrOutboundBuilderClosed = errors.New("outbound builder closed")
 
 // CacheConfig controls the optional outbound instance cache.
 type CacheConfig struct {
-	MaxEntries       int
-	BuildConcurrency int
-	IdleTimeout      time.Duration
+	MaxEntries          int
+	MaxWireGuardEntries int
+	BuildConcurrency    int
+	IdleTimeout         time.Duration
 }
 
 // CacheSnapshot is a point-in-time view of the cached builder's activity.
 type CacheSnapshot struct {
-	Size        int
-	Hits        uint64
-	Misses      uint64
-	Builds      uint64
-	BuildErrors uint64
-	Evictions   uint64
-	Refs        int
-	Queue       int
-	Waiters     int
-	Closed      bool
+	Size         int
+	HeavySize    int
+	MaxHeavySize int
+	Hits         uint64
+	Misses       uint64
+	Builds       uint64
+	BuildErrors  uint64
+	Evictions    uint64
+	Refs         int
+	Queue        int
+	Waiters      int
+	Closed       bool
 }
 
 type outboundMetadata struct {
@@ -94,6 +97,13 @@ func parseOutboundMetadata(raw json.RawMessage, relayPlatformID string) (outboun
 		network:      network,
 		dependencies: deps,
 	}, nil
+}
+
+func isHeavyOutbound(raw json.RawMessage) bool {
+	var header struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(raw, &header) == nil && header.Type == "wireguard"
 }
 
 func metadataDetour(options rawOutboundMetadata, relayPlatformID string) []string {
@@ -456,6 +466,7 @@ type cachedOutbound struct {
 	refs      int
 	waiters   int
 	lastUsed  time.Time
+	heavy     bool
 }
 
 // CachedBuilder lazily builds, coalesces and bounds heavy outbound instances.
@@ -479,6 +490,7 @@ type CachedBuilder struct {
 	baseClosed    bool
 	closeErr      error
 	refs          int
+	heavyEntries  int
 	queue         int
 	waiters       int
 	activeBuilds  int
@@ -500,6 +512,9 @@ func NewCachedBuilder(builder OutboundBuilder, config CacheConfig) *CachedBuilde
 	}
 	if config.IdleTimeout <= 0 {
 		config.IdleTimeout = DefaultOutboundCacheIdleTimeout
+	}
+	if config.MaxWireGuardEntries <= 0 {
+		config.MaxWireGuardEntries = max(1, config.MaxEntries/16)
 	}
 	b := &CachedBuilder{
 		builder:      builder,
@@ -624,11 +639,15 @@ func (b *CachedBuilder) acquire(ctx context.Context, key cacheKey, raw json.RawM
 			}
 		}
 
-		entry := &cachedOutbound{key: key, ready: make(chan struct{}), building: true, waiters: 1, lastUsed: time.Now()}
+		heavy := isHeavyOutbound(raw)
+		entry := &cachedOutbound{key: key, ready: make(chan struct{}), building: true, waiters: 1, lastUsed: time.Now(), heavy: heavy}
 		entry.element = b.lru.PushFront(entry)
 		entry.buildSlot = true
 		b.pendingBuilds++
 		b.entries[key] = entry
+		if heavy {
+			b.heavyEntries++
+		}
 		b.misses++
 		b.waiters++
 		b.queue++
@@ -834,6 +853,9 @@ func (b *CachedBuilder) releaseBuildSlotLocked(entry *cachedOutbound) {
 func (b *CachedBuilder) removeEntryLocked(entry *cachedOutbound) {
 	if b.entries[entry.key] == entry {
 		delete(b.entries, entry.key)
+		if entry.heavy {
+			b.heavyEntries--
+		}
 		b.signalEntryChangeLocked()
 	}
 	if entry.element != nil {
@@ -865,11 +887,12 @@ func (b *CachedBuilder) enforceLimitsLocked(now time.Time) []adapter.Outbound {
 		}
 		element = previous
 	}
-	for len(b.entries) > b.config.MaxEntries {
+	for len(b.entries) > b.config.MaxEntries || b.heavyEntries > b.config.MaxWireGuardEntries {
 		var candidate *cachedOutbound
 		for element := b.lru.Back(); element != nil; element = element.Prev() {
 			entry := element.Value.(*cachedOutbound)
-			if !entry.building && entry.refs == 0 && entry.waiters == 0 {
+			if !entry.building && entry.refs == 0 && entry.waiters == 0 &&
+				(len(b.entries) > b.config.MaxEntries || entry.heavy) {
 				candidate = entry
 				break
 			}
@@ -935,16 +958,18 @@ func (b *CachedBuilder) Snapshot() CacheSnapshot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return CacheSnapshot{
-		Size:        len(b.entries),
-		Hits:        b.hits,
-		Misses:      b.misses,
-		Builds:      b.builds,
-		BuildErrors: b.buildErrors,
-		Evictions:   b.evictions,
-		Refs:        b.refs,
-		Queue:       b.queue,
-		Waiters:     b.waiters,
-		Closed:      b.closed,
+		Size:         len(b.entries),
+		HeavySize:    b.heavyEntries,
+		MaxHeavySize: b.config.MaxWireGuardEntries,
+		Hits:         b.hits,
+		Misses:       b.misses,
+		Builds:       b.builds,
+		BuildErrors:  b.buildErrors,
+		Evictions:    b.evictions,
+		Refs:         b.refs,
+		Queue:        b.queue,
+		Waiters:      b.waiters,
+		Closed:       b.closed,
 	}
 }
 
