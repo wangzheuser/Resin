@@ -68,6 +68,7 @@ func TestOutboundProxyHandshakeCancellation(t *testing.T) {
 			if elapsed := time.Since(started); elapsed > 300*time.Millisecond {
 				t.Errorf("proxy handshake ignored cancellation: %s", elapsed)
 			}
+			_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(time.Second))
 			if err := <-peerResult; err != nil {
 				t.Errorf("proxy socket not closed at cancellation: %v", err)
 			}
@@ -262,8 +263,10 @@ func TestOutboundFailedHandshakeClosesSocket(t *testing.T) {
 				if err == nil {
 					t.Fatal("expected handshake rejection")
 				}
+				// The setup deadline can expire before the first connection reaches Accept.
+				_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(time.Second))
 				if peerErr := <-peerResult; peerErr != nil {
-					t.Fatalf("socket remained open after rejected handshake: %v", peerErr)
+					t.Fatalf("expected a connected and closed peer after rejection: %v", peerErr)
 				}
 			})
 		}

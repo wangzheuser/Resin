@@ -153,3 +153,35 @@ func TestDialGateReleaseIsIdempotent(t *testing.T) {
 	}
 	releaseAgain()
 }
+
+func TestDialGateCanceledBeforeAcquire(t *testing.T) {
+	gate := NewDialGate(DialGateConfig{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := gate.Acquire(ctx); !errors.Is(err, context.Canceled) || gate.Snapshot().AcquiredTotal != 0 {
+		t.Fatalf("canceled admission: err=%v stats=%+v", err, gate.Snapshot())
+	}
+}
+
+func TestDialGateConcurrentAbandonRelease(t *testing.T) {
+	gate := NewDialGate(DialGateConfig{Concurrency: 1, BackgroundConcurrency: 1, WaitTimeout: time.Second})
+	for range 1000 {
+		p, err := gate.acquire(WithBackgroundDial(context.Background()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { p.Abandon(); close(done) }()
+		s := gate.Snapshot()
+		p.Release()
+		<-done
+		p.Abandon()
+		p.Release()
+		if s.Active != s.LogicalActive+s.Orphaned || s.BackgroundActive != s.LogicalActive {
+			t.Fatalf("inconsistent snapshot: %+v", s)
+		}
+		if s := gate.Snapshot(); s.Active != 0 || s.LogicalActive != 0 || s.BackgroundActive != 0 || s.Orphaned != 0 {
+			t.Fatalf("leaked permit: %+v", s)
+		}
+	}
+}

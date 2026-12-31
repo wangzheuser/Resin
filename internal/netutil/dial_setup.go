@@ -58,7 +58,7 @@ func DialWithSetup(setup context.Context, dial func(context.Context) (net.Conn, 
 	select {
 	case result := <-results:
 		conn, err = result.conn, result.err
-		permit.FinishSetup()
+		permit.Release()
 	case <-setup.Done():
 		permit.Abandon()
 		stop()

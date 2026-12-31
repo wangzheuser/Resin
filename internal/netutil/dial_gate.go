@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,14 +32,10 @@ type DialGate struct {
 	logicalSemaphore    chan struct{}
 	backgroundSemaphore chan struct{}
 	waitTimeout         time.Duration
-	active              atomic.Int64
-	logicalActive       atomic.Int64
-	backgroundActive    atomic.Int64
-	orphaned            atomic.Int64
+	mu                  sync.Mutex // Protect permit transitions and their counters together.
+	stats               DialGateStats
 	waiting             atomic.Int64
-	acquiredTotal       atomic.Uint64
 	busyTotal           atomic.Uint64
-	orphanedTotal       atomic.Uint64
 }
 
 // DialGateStats reports current and cumulative pressure on outbound dial setup.
@@ -131,11 +128,10 @@ func (g *DialGate) Acquire(ctx context.Context) (func(), error) {
 }
 
 type dialPermit struct {
-	gate             *DialGate
-	background       bool
-	logicalReleased  atomic.Bool
-	physicalReleased atomic.Bool
-	orphaned         atomic.Bool
+	gate       *DialGate
+	background bool
+	released   bool
+	orphaned   bool
 }
 
 func (g *DialGate) acquire(ctx context.Context) (*dialPermit, error) {
@@ -144,6 +140,9 @@ func (g *DialGate) acquire(ctx context.Context) (*dialPermit, error) {
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := setupError(ctx); err != nil {
+		return nil, err
 	}
 	g.waiting.Add(1)
 	defer g.waiting.Add(-1)
@@ -199,49 +198,43 @@ func (g *DialGate) acquire(ctx context.Context) (*dialPermit, error) {
 			return nil, fmt.Errorf("%w: %v", ErrDialGateBusy, err)
 		}
 	}
-	g.active.Add(1)
-	g.logicalActive.Add(1)
+	g.mu.Lock()
+	g.stats.Active++
+	g.stats.LogicalActive++
 	if background && g.backgroundSemaphore != nil {
-		g.backgroundActive.Add(1)
+		g.stats.BackgroundActive++
 	}
-	g.acquiredTotal.Add(1)
+	g.stats.AcquiredTotal++
+	g.mu.Unlock()
 	return &dialPermit{gate: g, background: background}, nil
 }
 
-// FinishSetup releases the logical dial slot after setup finishes normally.
-// The physical slot remains owned until the dialer returns and Release runs.
-func (p *dialPermit) FinishSetup() {
-	if p == nil || p.gate == nil {
-		return
-	}
-	p.releaseLogical()
-}
-
-// Abandon transfers a timed-out setup to the bounded orphan reserve. The
-// physical permit stays held until the underlying dialer actually returns.
+// Abandon frees logical capacity only. The dialer still holds the physical slot.
 func (p *dialPermit) Abandon() {
 	if p == nil || p.gate == nil {
 		return
 	}
-	if !p.physicalReleased.Load() && p.orphaned.CompareAndSwap(false, true) {
-		p.gate.orphaned.Add(1)
-		p.gate.orphanedTotal.Add(1)
-	}
-	p.releaseLogical()
-}
-
-func (p *dialPermit) releaseLogical() {
-	if p == nil || p.gate == nil || !p.logicalReleased.CompareAndSwap(false, true) {
+	g := p.gate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if p.released || p.orphaned {
 		return
 	}
-	gate := p.gate
-	gate.logicalActive.Add(-1)
-	if p.background && gate.backgroundSemaphore != nil {
-		gate.backgroundActive.Add(-1)
-		<-gate.backgroundSemaphore
+	p.releaseLogicalLocked()
+	p.orphaned = true
+	g.stats.Orphaned++
+	g.stats.OrphanedTotal++
+}
+
+func (p *dialPermit) releaseLogicalLocked() {
+	g := p.gate
+	g.stats.LogicalActive--
+	if p.background && g.backgroundSemaphore != nil {
+		g.stats.BackgroundActive--
+		<-g.backgroundSemaphore
 	}
-	if gate.logicalSemaphore != nil {
-		<-gate.logicalSemaphore
+	if g.logicalSemaphore != nil {
+		<-g.logicalSemaphore
 	}
 }
 
@@ -250,16 +243,21 @@ func (p *dialPermit) Release() {
 	if p == nil || p.gate == nil {
 		return
 	}
-	p.releaseLogical()
-	if !p.physicalReleased.CompareAndSwap(false, true) {
+	g := p.gate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if p.released {
 		return
 	}
-	if p.orphaned.CompareAndSwap(true, false) {
-		p.gate.orphaned.Add(-1)
+	p.released = true
+	if p.orphaned {
+		g.stats.Orphaned--
+	} else {
+		p.releaseLogicalLocked()
 	}
-	p.gate.active.Add(-1)
-	if p.gate.semaphore != nil {
-		<-p.gate.semaphore
+	g.stats.Active--
+	if g.semaphore != nil {
+		<-g.semaphore
 	}
 }
 
@@ -277,16 +275,13 @@ func (g *DialGate) Snapshot() DialGateStats {
 	if g == nil {
 		return DialGateStats{}
 	}
-	return DialGateStats{
-		Active:           g.active.Load(),
-		LogicalActive:    g.logicalActive.Load(),
-		BackgroundActive: g.backgroundActive.Load(),
-		Orphaned:         g.orphaned.Load(),
-		Waiting:          g.waiting.Load(),
-		AcquiredTotal:    g.acquiredTotal.Load(),
-		BusyTotal:        g.busyTotal.Load(),
-		OrphanedTotal:    g.orphanedTotal.Load(),
-	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s := g.stats
+	s.Waiting = g.waiting.Load()
+	s.BusyTotal = g.busyTotal.Load()
+	return s
+
 }
 
 var defaultDialGate atomic.Pointer[DialGate]

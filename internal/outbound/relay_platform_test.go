@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -563,5 +564,67 @@ func TestSingboxBuilder_BuildsAndReusesRelayPlatformDetour(t *testing.T) {
 	reused, ok := builder.outboundManager.Outbound(detourTag)
 	if !ok || reused != group {
 		t.Fatal("relay Platform detour should be reused")
+	}
+}
+
+type blockingRelayHandshake struct {
+	net.Conn
+	started chan struct{}
+}
+
+func (c *blockingRelayHandshake) NeedHandshake() bool { return true }
+func (c *blockingRelayHandshake) Write([]byte) (int, error) {
+	close(c.started)
+	return c.Conn.Write([]byte{1})
+}
+
+func TestPlatformRelayDialer_CancelBlockedHandshake(t *testing.T) {
+	entry, outbound := newRelayCandidate(t, "203.0.113.1", 1001, "relay")
+	client, peer := net.Pipe()
+	defer peer.Close()
+	early := &blockingRelayHandshake{client, make(chan struct{})}
+	outbound.dial = func(context.Context) (net.Conn, error) { return early, nil }
+	entries := map[node.Hash]*node.NodeEntry{entry.Hash: entry}
+	pool := &relayTestPool{
+		entries:   entries,
+		platforms: map[string]*platform.Platform{"relay-id": buildRelayTestPlatform("relay-id", entries)},
+	}
+	dialer := newPlatformRelayDialer(pool, "relay-id", func(*node.NodeEntry) (string, error) { return "", nil }, nil)
+	gate := netutil.NewDialGate(netutil.DialGateConfig{Concurrency: 1, BackgroundConcurrency: 1})
+	netutil.SetDefaultDialGate(gate)
+	defer netutil.SetDefaultDialGate(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := netutil.DialWithSetup(netutil.WithBackgroundDial(ctx), func(lifetime context.Context) (net.Conn, error) {
+			return dialer.DialContext(lifetime, "tcp", M.ParseSocksaddr("198.51.100.10:443"))
+		})
+		done <- err
+	}()
+	select {
+	case <-early.started:
+	case <-time.After(time.Second):
+		t.Fatal("handshake did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("setup: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("setup did not stop")
+	}
+	deadline := time.Now().Add(time.Second)
+	for gate.Snapshot().Active != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if s := gate.Snapshot(); s.AcquiredTotal != 1 || s.Active != 0 || s.BackgroundActive != 0 || s.LogicalActive != 0 || s.Orphaned != 0 {
+		t.Fatalf("handshake did not release permit: %+v", s)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("peer read: %v", err)
 	}
 }

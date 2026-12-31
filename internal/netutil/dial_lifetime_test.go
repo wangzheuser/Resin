@@ -29,13 +29,14 @@ func (o *lifetimeHTTPOutbound) DialContext(ctx context.Context, network string, 
 }
 
 func TestHTTPGetViaOutboundKeepsEstablishedLifetime(t *testing.T) {
+	deadline := time.Now().Add(300 * time.Millisecond)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(time.Until(deadline) + 50*time.Millisecond)
 		_, _ = w.Write([]byte("ok"))
 	}))
 	defer srv.Close()
 	ob := &lifetimeHTTPOutbound{contexts: make(chan context.Context, 1)}
-	ctx := WithDialDeadline(context.Background(), time.Now().Add(30*time.Millisecond))
+	ctx := WithDialDeadline(context.Background(), deadline)
 	body, _, err := HTTPGetViaOutbound(ctx, ob, srv.URL, OutboundHTTPOptions{})
 	if err != nil || string(body) != "ok" {
 		t.Fatalf("established HTTP stream was canceled by setup: body=%q err=%v", body, err)

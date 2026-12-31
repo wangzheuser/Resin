@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -88,22 +89,25 @@ func TestHTTPGetViaOutboundEarlyHandshake(t *testing.T) {
 }
 
 func TestHTTPGetViaOutboundEarlyHandshakeTimeoutCloses(t *testing.T) {
-	client, peer := net.Pipe()
-	defer peer.Close()
-	defer client.Close()
-	_ = client.SetWriteDeadline(time.Now().Add(time.Second))
-	var conn *lazyHTTPConn
-	ob := &lazyHTTPOutbound{dial: func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
-		conn = &lazyHTTPConn{Conn: client, ctx: ctx, stall: true}
-		return conn, nil
-	}}
-	ctx := WithDialDeadline(context.Background(), time.Now().Add(30*time.Millisecond))
-	start := time.Now()
-	_, _, err := HTTPGetViaOutbound(ctx, ob, "http://example.test/", OutboundHTTPOptions{})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("handshake error=%v, want deadline exceeded", err)
-	}
-	if time.Since(start) > 400*time.Millisecond || !conn.closed.Load() {
-		t.Fatal("stalled handshake did not release its connection within the budget")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer peer.Close()
+		defer client.Close()
+		_ = client.SetWriteDeadline(time.Now().Add(time.Second))
+		conn := &lazyHTTPConn{Conn: client, stall: true}
+		ob := &lazyHTTPOutbound{dial: func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+			conn.ctx = ctx
+			return conn, nil
+		}}
+		ctx := WithDialDeadline(context.Background(), time.Now().Add(30*time.Millisecond))
+		start := time.Now()
+		_, _, err := HTTPGetViaOutbound(ctx, ob, "http://example.test/", OutboundHTTPOptions{})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("handshake error=%v, want deadline exceeded", err)
+		}
+		synctest.Wait()
+		if time.Since(start) != 30*time.Millisecond || !conn.closed.Load() {
+			t.Fatal("stalled handshake did not release its connection at the deadline")
+		}
+	})
 }

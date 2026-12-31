@@ -16,9 +16,7 @@ import (
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing/common"
 	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 )
 
 const (
@@ -165,14 +163,11 @@ func (d *platformRelayDialer) DialContext(
 		candidate := candidates[(start+i)%len(candidates)]
 		conn, dialErr := candidate.outbound.DialContext(ctx, network, destination)
 		if dialErr == nil {
-			if earlyConn, ok := common.Cast[N.EarlyConn](conn); ok && earlyConn.NeedHandshake() {
-				_, dialErr = conn.Write(nil)
+			dialErr = netutil.CompleteEarlyHandshake(ctx, conn)
+			if dialErr == nil {
+				return conn, nil
 			}
-		}
-		if dialErr == nil {
-			return conn, nil
-		}
-		if conn != nil {
+		} else if conn != nil {
 			_ = conn.Close()
 		}
 		if netutil.IsLocalResourceExhausted(dialErr) {
