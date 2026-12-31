@@ -167,9 +167,14 @@ func (r *Router) routePlatform(plat *platform.Platform, account, target string, 
 	if err != nil {
 		return RouteResult{}, err
 	}
-	if !r.validEgressRoute(plat, result) {
+	if !r.validEgressRoute(plat, result, targetDomain) {
 		r.DiscardRouteLease(withPlatformContext(plat, result), account, target, opts.excluded)
-		return RouteResult{}, ErrNoAvailableNodes
+		// An IP picker may already have reserved active load. Undo it before repicking.
+		if opts.use != nil && opts.use.stats != nil {
+			opts.use.stats.changeActive(opts.use.ip, -1)
+			opts.use.stats = nil
+		}
+		return RouteResult{}, errPlatformChanged
 	}
 	if hasFailedEgress && result.EgressIP != failedEgress {
 		r.targetEgress.clearFailedLeaseEgress(plat.ID, account)
@@ -223,16 +228,17 @@ func (r *Router) RequiresClassifiedEgress(name string) bool {
 	return err == nil && plat.EgressFilter.Active()
 }
 
-func (r *Router) validEgressRoute(plat *platform.Platform, route RouteResult) bool {
+func (r *Router) validEgressRoute(plat *platform.Platform, route RouteResult, domain string) bool {
 	entry, ok := r.pool.GetEntry(route.NodeHash)
 	return ok && entry == route.entry && route.outbound != nil && entry.Outbound.Load() == route.outbound &&
 		entry.IsHealthy() && entry.GetEgressIP() == route.EgressIP && plat.View().Contains(route.NodeHash) &&
-		plat.AllowsEgress(entry, route.EgressIP) && entry.Outbound.Load() == route.outbound && entry.GetEgressIP() == route.EgressIP
+		plat.AllowsEgress(entry, route.EgressIP) && !r.targetEgress.isOpenDomain(plat.ID, route.EgressIP, domain) &&
+		entry.Outbound.Load() == route.outbound && entry.GetEgressIP() == route.EgressIP
 }
 
-func (r *Router) IsRouteUsable(route RouteResult) bool {
+func (r *Router) IsRouteUsable(route RouteResult, target string) bool {
 	plat, ok := r.pool.GetPlatform(route.PlatformID)
-	return ok && r.validEgressRoute(plat, route)
+	return ok && r.validEgressRoute(plat, route, netutil.ExtractDomain(target))
 }
 
 func (r *Router) ensurePlatformState(platformID string) *PlatformRoutingState {
@@ -243,6 +249,17 @@ func (r *Router) ensurePlatformState(platformID string) *PlatformRoutingState {
 }
 
 func (r *Router) allocate(plat *platform.Platform, state *PlatformRoutingState, target string, opts routeOptions, sticky bool) (RouteResult, error) {
+	// Retry within the same policy, keeping verification and hard exclusions intact.
+	if len(opts.excluded) > 0 && r.targetEgress.hasSuccess(plat.ID, target) {
+		opts.skip = func(h node.Hash, ip netip.Addr) bool {
+			return !r.targetEgress.recentSuccess(plat.ID, target, ip) || r.targetEgress.deferredNode(plat.ID, h, ip, target)
+		}
+		result, err := r.pick(plat, state, target, opts, sticky)
+		if !errors.Is(err, ErrNoAvailableNodes) {
+			return result, err
+		}
+		opts.skip = nil
+	}
 	if !r.targetEgress.hasDeferred.Load() {
 		return r.pick(plat, state, target, opts, sticky)
 	}
@@ -604,6 +621,10 @@ func (r *Router) selectLiveRandomRoute(
 ) (node.Hash, *node.NodeEntry, error) {
 	var lastMissing node.Hash
 	eligible := func(entry *node.NodeEntry) bool {
+		// RecordHealth can open a circuit before the platform view is refreshed.
+		if !entry.IsHealthy() {
+			return false
+		}
 		ip := entry.GetEgressIP()
 		_, excluded := opts.excluded[ip]
 		return !excluded && (opts.skip == nil || !opts.skip(entry.Hash, ip)) && plat.AllowsEgress(entry, ip) && !r.targetEgress.isOpenDomain(plat.ID, ip, targetDomain)
@@ -909,7 +930,7 @@ func (r *Router) deleteLeaseIfMatch(platformID, account string, nodeHash node.Ha
 
 // RecordTargetEgressFailure records a target-specific network failure and reports a circuit opening.
 func (r *Router) RecordTargetEgressFailure(route RouteResult, target, failureKind string) bool {
-	if r == nil {
+	if r == nil || failureKind == "canceled" || failureKind == "local_resource_exhausted" {
 		return false
 	}
 	return r.targetEgress.recordFailure(route.PlatformID, route.EgressIP, target, failureKind)

@@ -33,7 +33,7 @@ func resolveRoutedOutboundExcluding(
 			obPtr := result.SelectedOutbound()
 			current, ok := pool.GetEntry(result.NodeHash)
 			if ok && current == entry && obPtr != nil && entry.Outbound.Load() == obPtr &&
-				entry.IsHealthy() && entry.GetEgressIP() == result.EgressIP && router.IsRouteUsable(result) && entry.Outbound.Load() == obPtr {
+				entry.IsHealthy() && entry.GetEgressIP() == result.EgressIP && router.IsRouteUsable(result, target) && entry.Outbound.Load() == obPtr {
 				return routedOutbound{Route: result, Use: use, Outbound: *obPtr}, nil
 			}
 		}

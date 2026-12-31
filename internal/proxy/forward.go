@@ -98,7 +98,7 @@ func (p *ForwardProxy) outboundHTTPTransport(routed routedOutbound) *http.Transp
 			p.transportPool = NewOutboundTransportPool(p.transportConfig)
 		}
 	})
-	return p.transportPool.Get(routed.Route.NodeHash, routed.Outbound, p.metricsSink)
+	return p.transportPool.get(routed.Route, routed.Outbound, p.metricsSink)
 }
 
 func (p *ForwardProxy) directHTTPTransport() *http.Transport {
@@ -341,8 +341,7 @@ func forwardRequestReplaySafe(r *http.Request) bool {
 // upstream. The proxy's high-cardinality callers primarily issue GET requests;
 // keeping this list explicit prevents accidental replay of writes.
 func canRetryForwardRequest(r *http.Request, trace *upstreamRequestTrace) bool {
-	// GotConn precedes any request write, including a partial failed write.
-	// Retrying only before it avoids replay when WroteRequest reports an error.
+	// Once admitted, a failed write may already have sent a prefix.
 	if r == nil || trace == nil || trace.gotConn.Load() {
 		return false
 	}
@@ -362,11 +361,11 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	defer lifecycle.finish()
 	lifecycle.setAccount(account)
 
-	var route routing.RouteResult
-	var use *routing.RouteUse
-	defer func() { use.Release() }()
+	var route, initialRoute routing.RouteResult
+	var upstream routedHTTPTransport
+	defer func() { upstream.release() }()
 	var hasRoute bool
-	var transport *http.Transport
+	var transport http.RoundTripper
 	if p.bypass != nil && p.bypass.ShouldBypass(r.Host) {
 		if p.router.RequiresClassifiedEgress(platName) {
 			lifecycle.setProxyError(ErrEgressBypassConflict)
@@ -383,19 +382,14 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			writeProxyError(w, routeErr)
 			return
 		}
-		use = routed.Use
-		route = routed.Route
+		upstream = routedHTTPTransport{routedOutbound: routed, router: p.router, pool: p.pool,
+			platform: platName, account: account, target: r.Host, transport: p.outboundHTTPTransport}
 		hasRoute = true
-		lifecycle.setRouteResult(route)
-		if p.health != nil {
-			go p.health.RecordLatency(route.NodeHash, netutil.ExtractDomain(r.Host), nil)
-		}
-		transport = p.outboundHTTPTransport(routed)
+		transport = &upstream
 	}
 	var resp *http.Response
 	var err error
 	var upstreamTrace *upstreamRequestTrace
-	initialRoute := route
 	excludedEgressIPs := make(map[netip.Addr]struct{}, 1)
 	for attempt := 0; attempt < 2; attempt++ {
 		attemptCtx := r.Context()
@@ -408,9 +402,12 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			attemptCtx = netutil.WithDialDeadline(attemptCtx, deadline)
 		}
-		outReq := prepareForwardOutboundRequest(r).WithContext(attemptCtx)
 		upstreamTrace = newUpstreamRequestTrace()
-		outReq = outReq.WithContext(httptrace.WithClientTrace(outReq.Context(), upstreamTrace.clientTrace()))
+		upstream.trace = upstreamTrace
+		outReq := prepareForwardOutboundRequest(r).WithContext(attemptCtx)
+		if !hasRoute {
+			outReq = outReq.WithContext(httptrace.WithClientTrace(outReq.Context(), upstreamTrace.clientTrace()))
+		}
 		pendingEgressHeaderBytes := headerWireLen(outReq.Header)
 		var egressBodyCounter *countingReadCloser
 		if outReq.Body != nil && outReq.Body != http.NoBody {
@@ -419,6 +416,18 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		resp, err = transport.RoundTrip(outReq)
+		if hasRoute {
+			route = upstream.Route
+			lifecycle.setRouteResult(route)
+			if attempt == 0 {
+				initialRoute = route
+			}
+		}
+		// A queued request can expire without acquiring a connection.
+		attempted := upstreamTrace.attempted()
+		if hasRoute && attempted && p.health != nil {
+			go p.health.RecordLatency(route.NodeHash, netutil.ExtractDomain(r.Host), nil)
+		}
 		if upstreamTrace.shouldCommitEgress() {
 			lifecycle.addEgressBytes(pendingEgressHeaderBytes)
 			if egressBodyCounter != nil {
@@ -446,7 +455,7 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			lifecycle.setNetOK(true)
 			return
 		}
-		if hasRoute && !localTransportFailure(err) {
+		if hasRoute && attempted && !localTransportFailure(err) {
 			recordPassiveResultAsync(p.health, route, false)
 			if status, ok := extractHTTPStatusCode(err); ok {
 				p.router.RecordHandshakeStatus(route, status)
@@ -463,22 +472,13 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if attempt == 0 && hasRoute && r.Context().Err() == nil && !netutil.IsLocalResourceExhausted(err) && canRetryForwardRequest(r, upstreamTrace) {
+		if attempt == 0 && hasRoute && attempted && r.Context().Err() == nil && !netutil.IsLocalResourceExhausted(err) && canRetryForwardRequest(r, upstreamTrace) {
 			excludedEgressIPs[route.EgressIP] = struct{}{}
 			p.router.RecordRouteFailover(nil)
 			logRouteFailover("retry", initialRoute, routing.RouteResult{}, r.Host, summarizeUpstreamError(err).Kind, decisionID)
-			use.Release()
-			next, nextErr := resolveRoutedOutboundExcluding(
-				p.router, p.pool, platName, account, r.Host, excludedEgressIPs,
-			)
-			if nextErr == nil {
-				use = next.Use
-				route = next.Route
-				transport = p.outboundHTTPTransport(next)
-				lifecycle.setRouteResult(route)
-				if p.health != nil {
-					go p.health.RecordLatency(route.NodeHash, netutil.ExtractDomain(r.Host), nil)
-				}
+			upstream.release()
+			upstream.excluded = excludedEgressIPs
+			if upstream.reselect() {
 				continue
 			}
 			failed := false

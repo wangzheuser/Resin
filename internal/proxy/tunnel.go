@@ -174,21 +174,12 @@ func prepareConnectTunnel(
 	var initialProxyErr *ProxyError
 	var initialUpstreamErr error
 	var routed routedOutbound
-	for attempt := 0; attempt < 2; attempt++ {
+	reselected := false
+	var firstDeadline time.Time
+	for attempt := 0; attempt < 2; {
 		start := time.Now()
 		var routeErr *ProxyError
-		if attempt == 0 {
-			routed, routeErr = resolveRoutedOutbound(deps.router, deps.pool, platformName, account, target)
-		} else {
-			routed, routeErr = resolveRoutedOutboundExcluding(
-				deps.router,
-				deps.pool,
-				platformName,
-				account,
-				target,
-				excludedEgressIPs,
-			)
-		}
+		routed, routeErr = resolveRoutedOutboundExcluding(deps.router, deps.pool, platformName, account, target, excludedEgressIPs)
 		if deps.timings != nil {
 			deps.timings[PhaseRoute].add(time.Since(start))
 		}
@@ -220,13 +211,13 @@ func prepareConnectTunnel(
 			deps.onRoute(routed.Route)
 		}
 		domain := netutil.ExtractDomain(target)
-		if deps.health != nil {
-			go deps.health.RecordLatency(routed.Route.NodeHash, domain, nil)
-		}
 		attemptCtx := ctx
 		var attemptCancel context.CancelFunc
 		if attempt == 0 {
-			attemptCtx, attemptCancel = context.WithTimeout(ctx, connectAttemptBudget)
+			if firstDeadline.IsZero() {
+				firstDeadline = time.Now().Add(connectAttemptBudget)
+			}
+			attemptCtx, attemptCancel = context.WithDeadline(ctx, firstDeadline)
 		}
 		start = time.Now()
 		var setupState struct {
@@ -235,9 +226,23 @@ func prepareConnectTunnel(
 			since           time.Time
 			dial, handshake PhaseTiming
 		}
-		setupState.stage, setupState.since = "dial", start
-		outbound := routed.Outbound
+		setupState.stage, setupState.since = "setup", start
+		outbound, selected := routed.Outbound, routed.Route
 		rawConn, err := netutil.DialWithSetup(attemptCtx, func(lifetime context.Context) (net.Conn, error) {
+			// The gate can outlive the selected node or the request budget.
+			usable := deps.router.IsRouteUsable(selected, target)
+			setupState.Lock()
+			if err := attemptCtx.Err(); err != nil {
+				setupState.Unlock()
+				return nil, err
+			}
+			if !usable {
+				setupState.stage = "stale"
+				setupState.Unlock()
+				return nil, routing.ErrNoAvailableNodes
+			}
+			setupState.stage = "dial"
+			setupState.Unlock()
 			conn, err := outbound.DialContext(lifetime, "tcp", M.ParseSocksaddr(target))
 			setupState.Lock()
 			setupState.dial.add(time.Since(start))
@@ -280,10 +285,28 @@ func prepareConnectTunnel(
 		if attemptCancel != nil {
 			attemptCancel()
 		}
+		dialed := stage == "dial" || stage == "handshake"
+		if dialed && deps.health != nil {
+			go deps.health.RecordLatency(selected.NodeHash, domain, nil)
+		}
 		if err != nil {
 			routed.Use.Release()
 			if rawConn != nil {
 				_ = rawConn.Close()
+			}
+			if stage == "stale" && ctx.Err() == nil {
+				deps.router.DiscardRouteLease(selected, account, target, excludedEgressIPs)
+				if !reselected {
+					reselected = true
+					continue
+				}
+				if attempt > 0 {
+					failed := false
+					deps.router.RecordRouteFailover(&failed)
+					logRouteFailover("failed", initialRoute, routing.RouteResult{}, target, "route_unavailable", decisionID)
+					return tunnelPrepareResult{route: initialRoute, proxyErr: initialProxyErr, upstreamStage: "connect_dial", upstreamErr: initialUpstreamErr}
+				}
+				return tunnelPrepareResult{proxyErr: ErrNoAvailableNodes}
 			}
 			err = requestFailure(ctx, err)
 			proxyErr := classifyConnectError(err)
@@ -298,9 +321,11 @@ func prepareConnectTunnel(
 			if localTransportFailure(err) {
 				kind = "local"
 			}
-			observation.Finish(false, kind, false)
+			if dialed {
+				observation.Finish(false, kind, false)
+			}
 			logDialDecision(decisionID, attempt, routed.Route, stage, kind, observation.Suspect, alternatives)
-			if !localTransportFailure(err) {
+			if dialed && !localTransportFailure(err) {
 				recordPassiveResultAsync(deps.health, routed.Route, false)
 				if status, ok := extractHTTPStatusCode(err); ok {
 					deps.router.RecordHandshakeStatus(routed.Route, status)
@@ -319,12 +344,14 @@ func prepareConnectTunnel(
 			}
 			// The per-attempt budget can be spent while the overall setup
 			// deadline remains available for one different route.
-			if attempt == 0 && ctx.Err() == nil && !netutil.IsLocalResourceExhausted(err) {
+			if dialed && attempt == 0 && ctx.Err() == nil && !netutil.IsLocalResourceExhausted(err) {
 				initialProxyErr = proxyErr
 				initialUpstreamErr = err
 				excludedEgressIPs[routed.Route.EgressIP] = struct{}{}
 				deps.router.RecordRouteFailover(nil)
 				logRouteFailover("retry", initialRoute, routing.RouteResult{}, target, detail.Kind, decisionID)
+				attempt++
+				reselected = false
 				continue
 			}
 			if attempt > 0 {

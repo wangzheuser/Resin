@@ -14,6 +14,22 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
+// A parent's deadline can pass before its timer cancels this child.
+type expiredSetup struct{ context.Context }
+
+func (expiredSetup) Deadline() (time.Time, bool) { return time.Now().Add(-time.Second), true }
+
+func TestDialWithSetupExpiredBeforeCancelPropagation(t *testing.T) {
+	var calls atomic.Int32
+	_, err := DialWithSetup(expiredSetup{context.Background()}, func(context.Context) (net.Conn, error) {
+		calls.Add(1)
+		return nil, errors.New("unexpected dial")
+	})
+	if calls.Load() != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired setup: calls=%d err=%v", calls.Load(), err)
+	}
+}
+
 func TestDialWithSetupBoundsUncooperativeDialer(t *testing.T) {
 	setup, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()

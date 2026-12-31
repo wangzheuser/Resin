@@ -95,14 +95,38 @@ func (r *Router) RecordHandshakeStatus(route RouteResult, status int) {
 func (t *targetEgressCircuitTracker) deferredNode(platform string, h node.Hash, ip netip.Addr, domain string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	now := t.now()
 	until := t.handshakes[handshakeKey{platform, h}]
-	if state, ok := t.entries[targetEgressCircuitKey{platformID: platform, egressIP: ip, targetDomain: domain}]; ok && state.preferOthersUntil.After(until) {
-		until = state.preferOthersUntil
-	}
-	return !until.IsZero() && t.now().Before(until)
+	state := t.entries[targetEgressCircuitKey{platform, ip, domain}]
+	return now.Before(until) || state.deferred(now)
+}
+
+// A single failure affects new allocations only, without opening the circuit.
+func (s targetEgressCircuitState) deferred(now time.Time) bool {
+	return now.Before(s.preferOthersUntil) || (s.failureCount > 0 && now.Before(s.windowStart.Add(targetEgressFailureWindow)))
+}
+
+func (t *targetEgressCircuitTracker) hasSuccess(platform, domain string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.successes[targetScope{platform, domain}]) != 0
+}
+
+// Look up just the candidates under consideration, even on a large shared target.
+func (t *targetEgressCircuitTracker) recentSuccess(platform, domain string, ip netip.Addr) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.now().Before(t.successes[targetScope{platform, domain}][ip])
+}
+
+type targetScope struct {
+	platform, domain string
 }
 
 type targetEgressCircuitTracker struct {
+	successes         map[targetScope]map[netip.Addr]time.Time
+	successCount      int
+	nextSuccessPrune  time.Time
 	hasDeferred       atomic.Bool
 	handshakes        map[handshakeKey]time.Time
 	mu                sync.Mutex
@@ -132,6 +156,7 @@ func newTargetEgressCircuitTracker(now func() time.Time, maxEntries int) *target
 	}
 	return &targetEgressCircuitTracker{
 		now:          now,
+		successes:    make(map[targetScope]map[netip.Addr]time.Time),
 		maxEntries:   maxEntries,
 		handshakes:   make(map[handshakeKey]time.Time),
 		entries:      make(map[targetEgressCircuitKey]targetEgressCircuitState),
@@ -222,6 +247,16 @@ func (t *targetEgressCircuitTracker) recordFailure(platformID string, egressIP n
 		state.failureCount = 0
 		state.windowStart = time.Time{}
 	}
+	scope := targetScope{platformID, key.targetDomain}
+	m := t.successes[scope]
+	if _, ok := m[egressIP]; ok {
+		delete(m, egressIP)
+		t.successCount--
+		if len(m) == 0 {
+			delete(t.successes, scope)
+		}
+	}
+	t.hasDeferred.Store(true)
 	state.lastAccess = now
 	if state.windowStart.IsZero() || now.Sub(state.windowStart) > targetEgressFailureWindow {
 		state.windowStart = now
@@ -238,7 +273,6 @@ func (t *targetEgressCircuitTracker) recordFailure(platformID string, egressIP n
 			state.repeatDelay = min(state.repeatDelay+targetEgressOpenDuration, 3*targetEgressOpenDuration)
 		}
 		state.preferOthersUntil = state.openUntil.Add(state.repeatDelay + rand.N(targetEgressOpenDuration))
-		t.hasDeferred.Store(true)
 		state.failureCount = 0
 		state.windowStart = time.Time{}
 		opened = true
@@ -252,7 +286,7 @@ func (t *targetEgressCircuitTracker) recordFailure(platformID string, egressIP n
 		)
 	}
 	t.entries[key] = state
-	t.enforceBoundLocked()
+	t.enforceBoundLocked(now)
 	return opened
 }
 
@@ -266,13 +300,42 @@ func (t *targetEgressCircuitTracker) recordSuccess(platformID string, egressIP n
 		return
 	}
 	t.mu.Lock()
+	now := t.now()
 	state, existed := t.entries[key]
 	// A successful transfer finishing during the cooldown predates the open.
-	if existed && t.now().Before(state.openUntil) {
+	if existed && now.Before(state.openUntil) {
 		t.mu.Unlock()
 		return
 	}
 	delete(t.entries, key)
+	// Success samples cannot evict a hard circuit. Expire from completion, not reads.
+	if !now.Before(t.nextSuccessPrune) {
+		t.nextSuccessPrune = now.Add(time.Minute)
+		for scope, m := range t.successes {
+			for ip, until := range m {
+				if !now.Before(until) {
+					delete(m, ip)
+					t.successCount--
+				}
+			}
+			if len(m) == 0 {
+				delete(t.successes, scope)
+			}
+		}
+	}
+	scope := targetScope{platformID, key.targetDomain}
+	m := t.successes[scope]
+	_, known := m[egressIP]
+	if known || t.successCount < t.maxEntries {
+		if m == nil {
+			m = make(map[netip.Addr]time.Time)
+			t.successes[scope] = m
+		}
+		if !known {
+			t.successCount++
+		}
+		m[egressIP] = now.Add(targetEgressOpenDuration)
+	}
 	t.mu.Unlock()
 	if existed {
 		log.Printf(
@@ -385,7 +448,7 @@ func (t *targetEgressCircuitTracker) cleanupLocked(now time.Time) {
 	}
 	deferred := len(t.handshakes) != 0
 	for key, state := range t.entries {
-		if now.Before(state.preferOthersUntil) {
+		if state.deferred(now) {
 			deferred = true
 		}
 		if now.Sub(state.lastAccess) > targetEgressEntryTTL {
@@ -400,11 +463,15 @@ func (t *targetEgressCircuitTracker) cleanupLocked(now time.Time) {
 	}
 }
 
-func (t *targetEgressCircuitTracker) enforceBoundLocked() {
+func (t *targetEgressCircuitTracker) enforceBoundLocked(now time.Time) {
 	for len(t.entries) > t.maxEntries {
 		var oldestKey targetEgressCircuitKey
 		var oldest time.Time
 		for key, state := range t.entries {
+			// A new entry is always a first failure, so there is a soft victim.
+			if now.Before(state.openUntil) {
+				continue
+			}
 			if oldest.IsZero() || state.lastAccess.Before(oldest) {
 				oldestKey = key
 				oldest = state.lastAccess

@@ -107,7 +107,7 @@ func (p *ReverseProxy) outboundHTTPTransport(routed routedOutbound) *http.Transp
 			p.transportPool = NewOutboundTransportPool(p.transportConfig)
 		}
 	})
-	return p.transportPool.Get(routed.Route.NodeHash, routed.Outbound, p.metricsSink)
+	return p.transportPool.get(routed.Route, routed.Outbound, p.metricsSink)
 }
 
 func (p *ReverseProxy) directHTTPTransport() *http.Transport {
@@ -404,11 +404,9 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	lifecycle.setTarget(parsed.Host, target.String())
 
-	var route routing.RouteResult
+	var upstream routedHTTPTransport
 	var hasRoute bool
-	var transport *http.Transport
-	var nodeHashRaw = route.NodeHash
-	domain := netutil.ExtractDomain(parsed.Host)
+	var transport http.RoundTripper
 	if p.bypass != nil && p.bypass.ShouldBypass(parsed.Host) {
 		if p.router.RequiresClassifiedEgress(parsed.PlatformName) {
 			lifecycle.setProxyError(ErrEgressBypassConflict)
@@ -425,15 +423,18 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeProxyError(w, routeErr)
 			return
 		}
-		defer routed.Use.Release()
-		route = routed.Route
+		upstream = routedHTTPTransport{routedOutbound: routed, router: p.router, pool: p.pool,
+			platform: parsed.PlatformName, account: account, target: parsed.Host,
+			transport: p.outboundHTTPTransport, trace: upstreamTrace, tlsHealth: p.health}
+		defer func() {
+			upstream.release()
+			lifecycle.setRouteResult(upstream.Route)
+			if p.health != nil && upstreamTrace.attempted() {
+				go p.health.RecordLatency(upstream.Route.NodeHash, netutil.ExtractDomain(parsed.Host), nil)
+			}
+		}()
 		hasRoute = true
-		nodeHashRaw = route.NodeHash
-		lifecycle.setRouteResult(route)
-		if p.health != nil {
-			go p.health.RecordLatency(nodeHashRaw, domain, nil)
-		}
-		transport = p.outboundHTTPTransport(routed)
+		transport = &upstream
 	}
 
 	proxy := &httputil.ReverseProxy{
@@ -443,15 +444,17 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			stripForwardingIdentityHeaders(req.Header)
 			pendingEgressHeaderBytes = headerWireLen(req.Header)
 
-			// Compose request-progress trace first so egress commit logic can
-			// observe whether the upstream request was actually written.
-			reqCtx := httptrace.WithClientTrace(req.Context(), upstreamTrace.clientTrace())
-
-			// Add httptrace for TLS latency measurement on HTTPS.
-			if parsed.Protocol == "https" && hasRoute && p.health != nil {
-				reporter := newReverseLatencyReporter(p.health, nodeHashRaw, domain)
-				reqCtx = httptrace.WithClientTrace(reqCtx, reporter.clientTrace())
+			reqCtx := req.Context()
+			if !hasRoute {
+				reqCtx = httptrace.WithClientTrace(reqCtx, upstreamTrace.clientTrace())
+			} else {
+				// Keep the original setup limit across any pre-dial reselection.
+				setup, cancel := netutil.ApplyDialDeadline(reqCtx)
+				deadline, _ := setup.Deadline()
+				cancel()
+				reqCtx = netutil.WithDialDeadline(reqCtx, deadline)
 			}
+
 			*req = *req.WithContext(reqCtx)
 		},
 		Transport: transport,
@@ -469,10 +472,10 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			lifecycle.setUpstreamError("reverse_roundtrip", err)
 			lifecycle.setNetOK(false)
 			lifecycle.setHTTPStatus(proxyErr.HTTPCode)
-			if hasRoute && !localTransportFailure(err) {
-				recordPassiveResultAsync(p.health, route, false)
+			if hasRoute && upstreamTrace.attempted() && !localTransportFailure(err) {
+				recordPassiveResultAsync(p.health, upstream.Route, false)
 				if status, ok := extractHTTPStatusCode(err); ok {
-					p.router.RecordHandshakeStatus(route, status)
+					p.router.RecordHandshakeStatus(upstream.Route, status)
 				}
 			}
 			writeProxyError(rw, proxyErr)
@@ -498,7 +501,7 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				lifecycle.setNetOK(true)
 				if hasRoute {
-					recordPassiveResultAsync(p.health, route, true)
+					recordPassiveResultAsync(p.health, upstream.Route, true)
 				}
 				return nil
 			}
@@ -524,7 +527,7 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// complexity is not worth it for the current phase.
 			lifecycle.setNetOK(true)
 			if hasRoute {
-				recordPassiveResultAsync(p.health, route, true)
+				recordPassiveResultAsync(p.health, upstream.Route, true)
 			}
 			return nil
 		},

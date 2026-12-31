@@ -1,0 +1,235 @@
+package routing
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Resinat/Resin/internal/model"
+	"github.com/Resinat/Resin/internal/platform"
+)
+
+func TestTargetQualityRouting(t *testing.T) {
+	for _, policy := range []platform.AllocationPolicy{"BALANCED", "PREFER_LOW_LATENCY", "PREFER_IDLE_IP", "PREFER_UNUSED_IP", "ROUND_ROBIN_IP", "RANDOM_IP", "LEAST_CONNECTIONS"} {
+		t.Run(string(policy), func(t *testing.T) {
+			r, _, p := allocationFixture(t, policy, 1, 1, 1)
+			now := time.Unix(1000, 0)
+			r.targetEgress = newTargetEgressCircuitTracker(func() time.Time { return now }, 16)
+			a, b, c := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.3")
+			const target = "api.example.org:443"
+			exclude := map[netip.Addr]struct{}{a: {}}
+			choose := func(want netip.Addr) {
+				t.Helper()
+				for range 8 {
+					route, use, err := r.AcquireRoute(p.Name, "", target, exclude)
+					if err != nil || route.EgressIP != want {
+						t.Fatalf("unexpected retry selection: %v", err)
+					}
+					use.Release()
+				}
+			}
+			good := RouteResult{PlatformID: p.ID, EgressIP: c}
+			r.RecordTargetEgressSuccess(good, "www.example.org:443")
+			choose(c)
+			if r.RecordTargetEgressFailure(good, target, "timeout") {
+				t.Fatal("opened on first failure")
+			}
+			if r.targetEgress.recentSuccess(p.ID, "example.org", c) {
+				t.Fatal("failure retained stale success")
+			}
+			choose(b)
+			for range 16 {
+				got, err := r.RouteRequest(p.Name, "", target)
+				if err != nil || got.EgressIP == c {
+					t.Fatal("first allocation ignored recent failure")
+				}
+			}
+			exclude[b] = struct{}{}
+			choose(c)
+			if !r.RecordTargetEgressFailure(good, target, "timeout") {
+				t.Fatal("second failure did not open")
+			}
+			r.RecordTargetEgressSuccess(good, target)
+			if _, err := r.RouteRequestExcluding(p.Name, "", target, exclude); !errors.Is(err, ErrNoAvailableNodes) {
+				t.Fatal("bypassed hard exclusions")
+			}
+			now = now.Add(targetEgressOpenDuration)
+			choose(c)
+			if r.LeaseCount(p.ID) != 0 || len(r.SnapshotIPLoad(p.ID)) != 0 {
+				t.Fatal("leaked load")
+			}
+		})
+	}
+}
+
+func TestTargetQualityFallbackAndScope(t *testing.T) {
+	r, pool, plat := allocationFixture(t, platform.AllocationPolicyRoundRobinIP, 1, 1, 1)
+	now := time.Unix(1000, 0)
+	tr := newTargetEgressCircuitTracker(func() time.Time { return now }, 4)
+	r.targetEgress = tr
+	first, err := r.RouteRequest(plat.Name, "sticky", "example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.RecordTargetEgressFailure(first, "example.org", "timeout")
+	hit, err := r.RouteRequest(plat.Name, "sticky", "example.org")
+	if err != nil || hit.EgressIP != first.EgressIP || hit.LeaseCreated {
+		t.Fatal("soft failure broke sticky lease")
+	}
+	if tr.deferredNode(plat.ID, first.NodeHash, first.EgressIP, "elsewhere.org") || tr.deferredNode("other", first.NodeHash, first.EgressIP, "example.org") {
+		t.Fatal("failure crossed scope")
+	}
+	now = now.Add(targetEgressFailureWindow)
+	if tr.deferredNode(plat.ID, first.NodeHash, first.EgressIP, "example.org") {
+		t.Fatal("failure did not decay")
+	}
+	r.RecordTargetEgressSuccess(first, "example.org")
+	if !tr.recentSuccess(plat.ID, "example.org", first.EgressIP) || tr.hasSuccess("other", "example.org") || tr.hasSuccess(plat.ID, "elsewhere.org") {
+		t.Fatal("success crossed scope")
+	}
+	for _, kind := range []string{"local_resource_exhausted", "canceled"} {
+		if r.RecordTargetEgressFailure(first, "example.org", kind) || !tr.recentSuccess(plat.ID, "example.org", first.EgressIP) {
+			t.Fatal("neutral outcome changed preference")
+		}
+	}
+	entry, _ := pool.GetEntry(first.NodeHash)
+	entry.RecordEgressVerification(first.EgressIP, time.Now(), false)
+	got, err := r.RouteRequestExcluding(plat.Name, "", "example.org", map[netip.Addr]struct{}{netip.MustParseAddr("192.0.2.3"): {}})
+	if err != nil || got.EgressIP == first.EgressIP {
+		t.Fatal("preferred unverified exit or failed to fall back")
+	}
+	now = now.Add(targetEgressOpenDuration)
+	if tr.recentSuccess(plat.ID, "example.org", first.EgressIP) {
+		t.Fatal("success did not decay")
+	}
+}
+
+func TestTargetQualityCapacity(t *testing.T) {
+	now := time.Unix(1000, 0)
+	tr := newTargetEgressCircuitTracker(func() time.Time { return now }, 1)
+	ip := netip.MustParseAddr("192.0.2.1")
+	tr.recordFailure("p", ip, "bad.example", "timeout")
+	tr.recordFailure("p", ip, "bad.example", "timeout")
+	now = now.Add(time.Second)
+	tr.recordFailure("p", ip.Next(), "bad.example", "timeout")
+	if tr.entryCount() != 1 || !tr.isOpenDomain("p", ip, "bad.example") {
+		t.Fatal("soft failure displaced an open circuit")
+	}
+	tr.recordSuccess("p", ip, "first.example")
+	tr.recordSuccess("p", ip, "second.example")
+	if !tr.isOpenDomain("p", ip, "bad.example") || tr.successCount != 1 || tr.hasSuccess("p", "second.example") {
+		t.Fatal("success evicted hard circuit or exceeded capacity")
+	}
+	now = now.Add(targetEgressOpenDuration)
+	tr.recordSuccess("p", ip, "second.example")
+	if tr.successCount != 1 || !tr.recentSuccess("p", "second.example", ip) || len(tr.successes) != 1 {
+		t.Fatal("expired sample blocked new success")
+	}
+}
+
+func TestTargetQualityStaleSelection(t *testing.T) {
+	for _, policy := range []platform.AllocationPolicy{"PREFER_IDLE_IP", "BALANCED", "PREFER_LOW_LATENCY", "LEAST_CONNECTIONS"} {
+		t.Run(string(policy), func(t *testing.T) {
+			r, pool, p := allocationFixture(t, policy, 1, 1, 1)
+			a := netip.MustParseAddr("192.0.2.1")
+			b, c := a.Next(), a.Next().Next()
+			const target = "example.org"
+			r.RecordTargetEgressSuccess(RouteResult{PlatformID: p.ID, EgressIP: b}, target)
+			r.RecordTargetEgressFailure(RouteResult{PlatformID: p.ID, EgressIP: c}, target, "timeout")
+			// Flip the preferred node after load reservation, before final validation.
+			r.onLeaseEvent = func(event LeaseEvent) {
+				if event.Type == LeaseCreate && event.EgressIP == b {
+					entry, _ := pool.GetEntry(event.NodeHash)
+					entry.RecordHealth(false, 1)
+				}
+			}
+			ex := map[netip.Addr]struct{}{a: {}}
+			stats := r.ensurePlatformState(p.ID).IPLoadStats
+			for range 4 {
+				got, use, err := r.AcquireRoute(p.Name, "sticky", target, ex)
+				if err != nil || got.EgressIP != c || stats.Get(b) != 0 || stats.Get(c) != 1 || stats.active[c] != 1 || len(stats.active) != 1 {
+					t.Fatal("failed to recover a stale selection onto the only healthy exit")
+				}
+				use.Release()
+				r.DeleteLease(p.ID, "sticky")
+				if len(stats.active) != 0 || len(r.SnapshotIPLoad(p.ID)) != 0 {
+					t.Fatal("stale selection leaked load")
+				}
+			}
+			ex[c] = struct{}{}
+			if _, _, err := r.AcquireRoute(p.Name, "sticky", target, ex); !errors.Is(err, ErrNoAvailableNodes) || r.LeaseCount(p.ID) != 0 {
+				t.Fatal("admitted stale or excluded node")
+			}
+		})
+	}
+}
+
+func TestTargetQualityConcurrentDiscard(t *testing.T) {
+	r, _, plat, _ := routeIdentityFixture(t, platform.AllocationPolicyPreferUnusedIP)
+	const target = "api.queue.example:443"
+	selected, use, err := r.AcquireRoute(plat.Name, "acct", target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.RecordTargetEgressFailure(selected, target, "timeout")
+	if !r.IsRouteUsable(selected, target) || !r.RecordTargetEgressFailure(selected, target, "timeout") ||
+		r.IsRouteUsable(selected, "www.queue.example:8443") || !r.IsRouteUsable(selected, "other.example") {
+		t.Fatal("incorrect circuit scope or soft deferral blocked a lease")
+	}
+	key := model.LeaseKey{PlatformID: plat.ID, Account: "acct"}
+	fresh := r.ReadLease(key)
+	fresh.CreatedAtNs++
+	if err := r.UpsertLease(*fresh); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			use.Release()
+			if r.DiscardRouteLease(selected, key.Account, target, nil) {
+				t.Error("discard removed a newer lease")
+			}
+		})
+	}
+	wg.Wait()
+	stats := r.ensurePlatformState(plat.ID).IPLoadStats
+	if got := r.ReadLease(key); got == nil || got.CreatedAtNs != fresh.CreatedAtNs || len(stats.active) != 0 || stats.Get(selected.EgressIP) != 1 {
+		t.Fatal("stale route corrupted active load or lease generation")
+	}
+}
+
+func TestTargetQualityConcurrentBound(t *testing.T) {
+	r, _, p := allocationFixture(t, platform.AllocationPolicyBalanced, 1, 1, 1)
+	r.targetEgress = newTargetEgressCircuitTracker(time.Now, 8)
+	ip := netip.MustParseAddr("192.0.2.1")
+	route := RouteResult{PlatformID: p.ID, EgressIP: ip}
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			target := fmt.Sprintf("test%d.example", i%16)
+			for range 8 {
+				r.RecordTargetEgressSuccess(route, target)
+				_, use, err := r.AcquireRoute(p.Name, "", target, map[netip.Addr]struct{}{ip: {}})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				use.Release()
+				r.RecordTargetEgressFailure(route, target, "timeout")
+				r.RecordTargetEgressSuccess(route, target)
+			}
+		})
+	}
+	wg.Wait()
+	tr := r.targetEgress
+	count := 0
+	for _, m := range tr.successes {
+		count += len(m)
+	}
+	if count != tr.successCount || count > tr.maxEntries || len(tr.successes) > count || len(tr.entries) > tr.maxEntries {
+		t.Fatalf("unbounded state: %d", count)
+	}
+}

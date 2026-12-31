@@ -227,6 +227,125 @@ func TestPrepareConnectTunnelRetriesOnceWithDifferentEgress(t *testing.T) {
 	}
 }
 
+func TestPrepareConnectTunnelPrefersRecentSuccessOnRetry(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	plat, _ := env.pool.GetPlatform("plat-id")
+	var first node.Hash
+	plat.View().Range(func(h node.Hash) bool { first = h; return false })
+	entry, _ := env.pool.GetEntry(first)
+	timeout := func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		return nil, context.DeadlineExceeded
+	}
+	setProxyE2EOutboundDialFunc(t, env, timeout)
+	addFailoverNode(t, env, `{"type":"direct","server":"unknown.invalid"}`, "192.0.2.131", timeout)
+	good, known := addFailoverNode(t, env, `{"type":"direct","server":"known.invalid"}`, "192.0.2.132",
+		func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+			conn, peer := net.Pipe()
+			t.Cleanup(func() { peer.Close() })
+			return conn, nil
+		})
+	env.pool.RebuildPlatform(plat)
+	if plat.View().Size() != 3 {
+		t.Fatal("expected three distinct candidates")
+	}
+	const target = "example.org:443"
+	installStickyLease(t, env.router, "acct", first, entry.GetEgressIP())
+	env.router.RecordTargetEgressSuccess(routing.RouteResult{PlatformID: plat.ID, EgressIP: known.GetEgressIP()}, target)
+	result := prepareConnectTunnel(context.Background(), tunnelDeps{router: env.router, pool: env.pool}, "plat", "acct", target)
+	if result.session == nil {
+		t.Fatal("retry did not recover")
+	}
+	defer result.session.upstreamConn.Close()
+	defer result.session.use.Release()
+	stats := env.router.TargetEgressStats()
+	if result.route.NodeHash != good || stats.FailoverAttempts != 1 || stats.FailoverSuccesses != 1 {
+		t.Fatal("expected exactly one retry on known working exit")
+	}
+}
+
+func TestConnectRetrySelectionChangesBeforeDial(t *testing.T) {
+	for _, mode := range []string{"stale", "refreshed", "after_selection", "no_alternative", "first_expired", "second_expired"} {
+		t.Run(mode, func(t *testing.T) {
+			env := newProxyE2EEnv(t)
+			p, _ := env.pool.GetPlatform("plat-id")
+			var first node.Hash
+			p.View().Range(func(h node.Hash) bool { first = h; return false })
+			a, _ := env.pool.GetEntry(first)
+			var firstDials, wrongDials, alternativeDials atomic.Int32
+			setProxyE2EOutboundDialFunc(t, env, func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+				firstDials.Add(1)
+				return nil, context.DeadlineExceeded
+			})
+			preferred, b := addFailoverNode(t, env, `{"type":"direct","server":"old.invalid"}`, "192.0.2.131",
+				func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+					wrongDials.Add(1)
+					return nil, errors.New("unexpected dial")
+				})
+			other, c := addFailoverNode(t, env, `{"type":"direct","server":"live.invalid"}`, "192.0.2.132",
+				func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+					alternativeDials.Add(1)
+					conn, peer := net.Pipe()
+					peer.Close()
+					return conn, nil
+				})
+			env.pool.RebuildPlatform(p)
+			const dst = "example.org:443"
+			installStickyLease(t, env.router, "sticky", first, a.GetEgressIP())
+			env.router.RecordTargetEgressSuccess(routing.RouteResult{PlatformID: p.ID, EgressIP: b.GetEgressIP()}, dst)
+			switch mode {
+			case "stale", "refreshed", "no_alternative":
+				b.RecordHealth(false, 1)
+				if mode == "refreshed" {
+					env.pool.NotifyNodeDirty(preferred)
+				}
+				if mode == "no_alternative" {
+					c.RecordHealth(false, 1)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			timings := new(ConnectTimings)
+			var last routing.RouteResult
+			deps := tunnelDeps{router: env.router, pool: env.pool, timings: timings, onRoute: func(r routing.RouteResult) {
+				last = r
+				if mode == "after_selection" && r.NodeHash == preferred {
+					b.RecordHealth(false, 1)
+				}
+				if mode == "first_expired" || mode == "second_expired" && r.NodeHash == preferred {
+					<-ctx.Done()
+				}
+			}}
+			res := prepareConnectTunnel(ctx, deps, "plat", "sticky", dst)
+			lease := env.router.ReadLease(model.LeaseKey{PlatformID: p.ID, Account: "sticky"})
+			if wrongDials.Load() != 0 || firstDials.Load() != 1 && mode != "first_expired" {
+				t.Fatal("invalid or repeated dial")
+			}
+			switch mode {
+			case "first_expired", "second_expired":
+				firstExpired := mode == "first_expired"
+				if res.proxyErr != ErrUpstreamTimeout || lease == nil || lease.NodeHash != last.NodeHash.Hex() ||
+					(firstDials.Load() == 0) != firstExpired || timings[PhaseDialFirst].Observed == firstExpired ||
+					timings[PhaseDialSecond].Observed || env.router.RecordTargetEgressFailure(last, dst, "timeout") {
+					t.Fatal("unused route was dialed, penalized or lost its lease")
+				}
+				if !firstExpired && !env.router.RecordTargetEgressFailure(routing.RouteResult{PlatformID: p.ID, EgressIP: a.GetEgressIP()}, dst, "timeout") {
+					t.Fatal("real first timeout was ignored")
+				}
+			case "no_alternative":
+				if res.proxyErr != ErrUpstreamTimeout || lease != nil || alternativeDials.Load() != 0 {
+					t.Fatal("expected rejection without a replacement lease")
+				}
+			default:
+				if res.session == nil || res.route.NodeHash != other || alternativeDials.Load() != 1 || lease == nil || lease.NodeHash != other.Hex() {
+					t.Fatal("healthy alternative not dialed and leased exactly once")
+				}
+				res.session.upstreamConn.Close()
+				res.session.use.Release()
+			}
+		})
+	}
+}
+
 func TestPrepareConnectTunnelRetriesEarlyHandshakeFailureBeforeCommit(t *testing.T) {
 	env := newProxyE2EEnv(t)
 	firstHash := node.HashFromRawOptions(json.RawMessage(`{"type":"stub","server":"127.0.0.1","server_port":1}`))

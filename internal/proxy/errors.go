@@ -126,6 +126,7 @@ func requestFailure(ctx context.Context, err error) error {
 
 func localTransportFailure(err error) bool {
 	return errors.Is(err, outbound.ErrOutboundBuilderClosed) ||
+		errors.Is(err, errStaleHTTPRoute) ||
 		errors.Is(err, errUpstreamCanceled) ||
 		netutil.IsLocalResourceExhausted(err)
 }
@@ -144,6 +145,9 @@ func classifyUpstreamError(err error) *ProxyError {
 	}
 	if netutil.IsLocalResourceExhausted(err) {
 		return ErrLocalResourceExhausted
+	}
+	if errors.Is(err, errStaleHTTPRoute) {
+		return ErrNoAvailableNodes
 	}
 	// Timeout (context deadline or OS-level).
 	if os.IsTimeout(err) || errors.Is(err, context.DeadlineExceeded) {

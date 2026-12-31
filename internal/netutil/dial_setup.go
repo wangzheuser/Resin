@@ -4,12 +4,24 @@ import (
 	"context"
 	"errors"
 	"net"
+	"time"
 )
+
+func setupError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Timer delivery and cancellation propagation can lag the actual deadline.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
 
 // DialWithSetup applies cancellation only until protocol setup finishes.
 // HTTP transports and CONNECT pumps own the returned stream's lifetime.
 func DialWithSetup(setup context.Context, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
-	if err := setup.Err(); err != nil {
+	if err := setupError(setup); err != nil {
 		return nil, err
 	}
 	permit, gateErr := acquireDefaultDialSlot(setup)
@@ -28,7 +40,7 @@ func DialWithSetup(setup context.Context, dial func(context.Context) (net.Conn, 
 	go func() {
 		defer permit.Release()
 		var conn net.Conn
-		err := lifetime.Err()
+		err := setupError(setup)
 		if err == nil {
 			conn, err = dial(lifetime)
 		}
@@ -53,8 +65,9 @@ func DialWithSetup(setup context.Context, dial func(context.Context) (net.Conn, 
 		cancel()
 		return nil, setup.Err()
 	}
-	if !stop() || (err == nil && setup.Err() != nil) {
-		err = setup.Err()
+	stop()
+	if setupErr := setupError(setup); setupErr != nil {
+		err = setupErr
 	}
 	if err == nil && conn == nil {
 		err = errors.New("outbound returned a nil connection")

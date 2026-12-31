@@ -9,7 +9,8 @@ import (
 // net/http transport so request-log egress bytes can be committed only when
 // the request has actually been written to upstream.
 type upstreamRequestTrace struct {
-	gotConn      atomic.Bool
+	dialStarted  atomic.Bool
+	gotConn      atomic.Bool // Admitted to write, including any partial write.
 	wroteRequest atomic.Bool
 }
 
@@ -22,14 +23,18 @@ func (t *upstreamRequestTrace) clientTrace() *httptrace.ClientTrace {
 		GotConn: func(httptrace.GotConnInfo) {
 			t.gotConn.Store(true)
 		},
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			// Only mark as written when transport reports write success.
-			// WroteRequest can also fire with Err!=nil for failed write attempts.
-			if info.Err == nil {
-				t.wroteRequest.Store(true)
-			}
-		},
+		WroteRequest: t.onWrite,
 	}
+}
+
+func (t *upstreamRequestTrace) onWrite(info httptrace.WroteRequestInfo) {
+	if info.Err == nil {
+		t.wroteRequest.Store(true)
+	}
+}
+
+func (t *upstreamRequestTrace) attempted() bool {
+	return t.dialStarted.Load() || t.gotConn.Load()
 }
 
 func (t *upstreamRequestTrace) shouldCommitEgress() bool {

@@ -18,6 +18,7 @@ import (
 	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/routing"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -75,6 +76,31 @@ func TestForwardProxyRetriesSafeHTTPOnDialFailure(t *testing.T) {
 	waitForNodeFailureCount(t, firstEntry, 1)
 	if stats := env.router.TargetEgressStats(); stats.FailoverAttempts != 1 || stats.FailoverSuccesses != 1 {
 		t.Fatalf("failover stats: %+v", stats)
+	}
+}
+
+func TestForwardExpiredBeforeDialIsNeutral(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	var calls atomic.Int32
+	setProxyE2EOutboundDialFunc(t, env, func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+		calls.Add(1)
+		return nil, context.DeadlineExceeded
+	})
+	fp := NewForwardProxy(ForwardProxyConfig{
+		ProxyToken: "tok", Router: env.router, Pool: env.pool, Health: env.pool, Events: NoOpEventEmitter{},
+	})
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://example.org/", nil)
+	req.Header.Set("Proxy-Authorization", basicAuth("tok", "plat:acct"))
+	fp.ServeHTTP(httptest.NewRecorder(), req)
+	lease := env.router.ReadLease(model.LeaseKey{PlatformID: "plat-id", Account: "acct"})
+	if lease == nil || calls.Load() != 0 || env.router.TargetEgressStats().FailoverAttempts != 0 {
+		t.Fatal("undialed HTTP request disturbed lease or retried")
+	}
+	route := routing.RouteResult{PlatformID: "plat-id", EgressIP: netip.MustParseAddr(lease.EgressIP)}
+	if env.router.RecordTargetEgressFailure(route, req.Host, "timeout") {
+		t.Fatal("undialed HTTP request counted as a failure")
 	}
 }
 
