@@ -629,6 +629,12 @@ func (r *Router) selectLiveRandomRoute(
 		_, excluded := opts.excluded[ip]
 		return !excluded && (opts.skip == nil || !opts.skip(entry.Hash, ip)) && plat.AllowsEgress(entry, ip) && !r.targetEgress.isOpenDomain(plat.ID, ip, targetDomain)
 	}
+	if len(opts.excluded) == 0 && plat.AllocationPolicy == platform.AllocationPolicyPreferIdleIP &&
+		r.targetEgress.hasSuccess(plat.ID, targetDomain) {
+		if h, entry := r.recentIdlePair(plat, stats, targetDomain, eligible); entry != nil && eligible(entry) {
+			return h, entry, nil
+		}
+	}
 	for i := 0; i < livePickAttempts; i++ {
 		h, err := randomRouteFiltered(
 			plat,

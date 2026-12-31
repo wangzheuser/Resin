@@ -233,3 +233,35 @@ func TestTargetQualityConcurrentBound(t *testing.T) {
 		t.Fatalf("unbounded state: %d", count)
 	}
 }
+
+func TestIdleFirstDialPrefersMultipleRecentExits(t *testing.T) {
+	r, _, p := allocationFixture(t, platform.AllocationPolicyPreferIdleIP, 1, 1, 1, 1)
+	const target = "api.example.org:443"
+	a, b := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	for _, ip := range []netip.Addr{a, b} {
+		r.RecordTargetEgressSuccess(RouteResult{PlatformID: p.ID, EgressIP: ip}, target)
+	}
+	measure := func(host string) int {
+		hits := 0
+		for range 1024 {
+			res, err := r.RouteRequest(p.Name, "", host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.EgressIP == a || res.EgressIP == b {
+				hits++
+			}
+		}
+		return hits
+	}
+	if hits := measure(target); hits < 850 || hits == 1024 {
+		t.Fatalf("recent pair selected %d/1024, want preference with exploration", hits)
+	}
+	if hits := measure("unrelated.net:443"); hits > 700 {
+		t.Fatalf("cross-target preference: %d", hits)
+	}
+	r.RecordTargetEgressFailure(RouteResult{PlatformID: p.ID, EgressIP: a}, target, "timeout")
+	if hits := measure(target); hits > 600 {
+		t.Fatalf("single success monopolized first dials: %d", hits)
+	}
+}

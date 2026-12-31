@@ -121,6 +121,43 @@ func randomRouteFiltered(
 	return h2, nil
 }
 
+// Require two different proven exits so one success cannot pin new leases.
+// Keep 1/8 of ordinary picks to discover new exits, and never scan the view here.
+func (r *Router) recentIdlePair(plat *platform.Platform, stats *IPLoadStats, domain string, eligible func(*node.NodeEntry) bool) (node.Hash, *node.NodeEntry) {
+	rng := randomRouteRNGPool.Get().(*rand.Rand)
+	defer randomRouteRNGPool.Put(rng)
+	if rng.IntN(8) == 0 {
+		return node.Zero, nil
+	}
+	view := plat.View()
+	var first *node.NodeEntry
+	for range 64 {
+		h, ok := view.RandomPick(rng)
+		if !ok {
+			break
+		}
+		e, ok := r.pool.GetEntry(h)
+		if !ok {
+			continue
+		}
+		ip := e.GetEgressIP()
+		if !r.targetEgress.recentSuccess(plat.ID, domain, ip) || !eligible(e) {
+			continue
+		}
+		if first == nil {
+			first = e
+			continue
+		}
+		if prev := first.GetEgressIP(); prev != ip {
+			if stats.Get(prev) < stats.Get(ip) {
+				return first.Hash, first
+			}
+			return h, e
+		}
+	}
+	return node.Zero, nil
+}
+
 // compareLatencies determines the latency values for h1 and h2.
 // Implements the 3-level comparison logic:
 // 1. Target domain present in both and recent.
