@@ -217,3 +217,43 @@ func TestEgressRecheckSuccessRequiresValidSample(t *testing.T) {
 		t.Fatal("missed changed egress on recheck")
 	}
 }
+
+func TestPeriodicFairnessFirstRecoverySharesBacklog(t *testing.T) {
+	pool, order := fairnessPool(t, 512)
+	now := time.Now()
+	for i, hash := range order {
+		e, _ := pool.GetEntry(hash)
+		e.CircuitOpenSince.Store(now.Add(-48 * time.Hour).UnixNano())
+		e.LastEgressUpdateAttempt.Store(now.Add(-24 * time.Hour).UnixNano())
+		if i < 3 {
+			// A failed probe records the attempt just after opening the circuit.
+			opened := now.Add(time.Duration(i-10) * time.Minute)
+			e.CircuitOpenSince.Store(opened.UnixNano())
+			e.LastEgressUpdateAttempt.Store(opened.Add(time.Millisecond).UnixNano())
+			e.LastEgressUpdate.Store(now.Add(-30 * time.Hour).UnixNano())
+		}
+	}
+	m := NewProbeManager(ProbeConfig{Pool: pool, Concurrency: 1, QueueCapacity: 1})
+	defer m.Stop()
+	m.enqueuePeriodicProbe(order[511], probeTaskKindLatency, probePriorityNormal)
+	m.scanEgress()
+	if m.periodicQueueFullEgress.Load() != 1 {
+		t.Fatal("expected a rejected enqueue")
+	}
+	takePeriodicTask(t, m)
+	for i := range 6 {
+		m.scanEgress()
+		got := takePeriodicTask(t, m).key.hash
+		e, _ := pool.GetEntry(got)
+		if i%2 == 0 && got != order[i/2] || i%2 == 1 && e.LastEgressUpdate.Load() != 0 {
+			t.Fatalf("turn %d: first recoveries and long-term failures must alternate", i)
+		}
+		// A second failure is due again but must join the normal backlog.
+		e.LastEgressUpdateAttempt.Store(now.Add(-6 * time.Minute).UnixNano())
+		m.refreshPeriodicNode(got)
+	}
+	m.scanEgress()
+	if e, _ := pool.GetEntry(takePeriodicTask(t, m).key.hash); e.LastEgressUpdate.Load() != 0 {
+		t.Fatal("repeat failure retained first recovery priority")
+	}
+}

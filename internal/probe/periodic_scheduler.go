@@ -144,19 +144,21 @@ type periodicProbeScheduler struct {
 	config        periodicProbeConfig
 	hasConfig     bool
 
-	egressScheduled  [2]*periodicProbeHeap
-	egressReady      [2]*periodicProbeHeap
-	latencyScheduled *periodicProbeHeap
-	latencyReady     *periodicProbeHeap
+	egressScheduled    [2]*periodicProbeHeap
+	egressReady        [2]*periodicProbeHeap
+	firstRecoveryReady *periodicProbeHeap
+	latencyScheduled   *periodicProbeHeap
+	latencyReady       *periodicProbeHeap
 }
 
 func newPeriodicProbeScheduler() *periodicProbeScheduler {
 	return &periodicProbeScheduler{
-		nodes:            make(map[node.Hash]*periodicNodeSchedule),
-		egressScheduled:  [2]*periodicProbeHeap{newPeriodicProbeHeap(true), newPeriodicProbeHeap(true)},
-		egressReady:      [2]*periodicProbeHeap{newPeriodicProbeHeap(false), newPeriodicProbeHeap(false)},
-		latencyScheduled: newPeriodicProbeHeap(true),
-		latencyReady:     newPeriodicProbeHeap(false),
+		nodes:              make(map[node.Hash]*periodicNodeSchedule),
+		egressScheduled:    [2]*periodicProbeHeap{newPeriodicProbeHeap(true), newPeriodicProbeHeap(true)},
+		egressReady:        [2]*periodicProbeHeap{newPeriodicProbeHeap(false), newPeriodicProbeHeap(false)},
+		firstRecoveryReady: newPeriodicProbeHeap(false),
+		latencyScheduled:   newPeriodicProbeHeap(true),
+		latencyReady:       newPeriodicProbeHeap(false),
 	}
 }
 
@@ -329,7 +331,15 @@ func (s *periodicProbeScheduler) promoteDueLocked(now time.Time) {
 	for group := range s.egressScheduled {
 		for len(s.egressScheduled[group].items) > 0 && !s.egressScheduled[group].items[0].deadline.After(now) {
 			item := s.egressScheduled[group].pop()
-			s.moveLocked(item, s.egressReady[group], item.deadline, item.lastAttempt)
+			ready := s.egressReady[group]
+			if group == 1 && item.entry.LastEgressUpdate.Load() > 0 {
+				// A failed probe opens the circuit just before writing its attempt time.
+				opened := item.entry.CircuitOpenSince.Load()
+				if opened > 0 && item.lastAttempt <= opened+int64(periodicLookahead) {
+					ready = s.firstRecoveryReady
+				}
+			}
+			s.moveLocked(item, ready, item.deadline, item.lastAttempt)
 		}
 	}
 	for len(s.latencyScheduled.items) > 0 && !s.latencyScheduled.items[0].deadline.After(now) {

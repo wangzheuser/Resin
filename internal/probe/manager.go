@@ -94,6 +94,7 @@ type ProbeManager struct {
 	periodicDuplicateEgress         atomic.Uint64
 	periodicDuplicateLatency        atomic.Uint64
 	egressRecoveryNext              bool // owned by the egress scan loop
+	egressBacklogNext               bool
 }
 
 const (
@@ -696,19 +697,17 @@ func (m *ProbeManager) scanEgress() {
 			return
 		default:
 		}
-		if len(s.egressReady[0].items)+len(s.egressReady[1].items) == 0 {
-			return
+		recovery := s.egressReady[1]
+		if s.firstRecoveryReady.Len() > 0 && (!m.egressBacklogNext || recovery.Len() == 0) {
+			recovery = s.firstRecoveryReady
 		}
-		group := 0
-		if m.egressRecoveryNext {
-			group = 1
+		group, ready := 0, s.egressReady[0]
+		if ready.Len() == 0 || (m.egressRecoveryNext && recovery.Len() > 0) {
+			group, ready = 1, recovery
 		}
-		if len(s.egressReady[group].items) == 0 {
-			group = 1 - group
-		}
-		item := s.egressReady[group].pop()
+		item := ready.pop()
 		if item == nil {
-			continue
+			return
 		}
 		state := s.nodes[item.hash]
 		if state == nil || state.egress != item {
@@ -742,6 +741,9 @@ func (m *ProbeManager) scanEgress() {
 		case probeEnqueueAccepted:
 			queued++
 			m.egressRecoveryNext = group == 0
+			if group == 1 {
+				m.egressBacklogNext = ready == s.firstRecoveryReady
+			}
 		case probeEnqueueQueueFull:
 			m.periodicQueueFullEgress.Add(1)
 			s.moveLocked(state.egress, s.egressScheduled[group], now, state.lastEgress)
