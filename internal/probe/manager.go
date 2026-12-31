@@ -2,9 +2,12 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net"
+	"net/http/httptrace"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -1179,6 +1182,23 @@ func (m *ProbeManager) probeLatency(hash node.Hash, entry *node.NodeEntry, testU
 	return false
 }
 
+type observationError struct {
+	result, stage string
+	cause         error
+}
+
+func (e *observationError) Error() string { return e.stage + ": " + e.result }
+func (e *observationError) Unwrap() error { return e.cause }
+
+// ObservationFailure returns only controlled labels. Network errors may contain private addresses.
+func ObservationFailure(err error) (result, stage string) {
+	var e *observationError
+	if errors.As(err, &e) {
+		return e.result, e.stage
+	}
+	return "probe_error", "unknown"
+}
+
 func ObserveEgress(ctx context.Context, entry *node.NodeEntry, timeout time.Duration) (netip.Addr, error) {
 	ctx = netutil.WithBackgroundDial(ctx)
 	return observeEgress(ctx, entry, timeout, egressTraceURL)
@@ -1189,27 +1209,55 @@ func observeEgress(ctx context.Context, entry *node.NodeEntry, timeout time.Dura
 	defer cancel()
 	out := entry.Outbound.Load()
 	if out == nil {
-		return netip.Addr{}, fmt.Errorf("node outbound not ready")
+		return netip.Addr{}, &observationError{"source_changed", "outbound", nil}
 	}
 	var identity netip.Addr
 	for _, forceHTTP1 := range []bool{true, false} {
-		body, _, err := netutil.HTTPGetViaOutbound(ctx, *out, url, netutil.OutboundHTTPOptions{
+		protocol := "alpn_"
+		if forceHTTP1 {
+			protocol = "http1_"
+		}
+		if entry.Outbound.Load() != out {
+			return netip.Addr{}, &observationError{"source_changed", protocol + "outbound", nil}
+		}
+		var phase atomic.Int32
+		requestCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			TLSHandshakeStart: func() { phase.Store(1) },
+			GotConn:           func(httptrace.GotConnInfo) { phase.Store(2) },
+		})
+		body, _, err := netutil.HTTPGetViaOutbound(requestCtx, *out, url, netutil.OutboundHTTPOptions{
 			RequireStatusOK: true, MaxResponseBytes: 8192, ForceHTTP1: forceHTTP1,
 		})
 		if err != nil {
-			return netip.Addr{}, err
+			stage := protocol + [...]string{"dial", "tls", "http"}[phase.Load()]
+			result := "fetch_error"
+			var status *netutil.HTTPStatusError
+			var networkErr net.Error
+			switch {
+			case netutil.IsLocalResourceExhausted(err):
+				result = "local_resource"
+			case errors.Is(err, context.Canceled):
+				result = "canceled"
+			case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkErr) && networkErr.Timeout():
+				result = "timeout"
+			case errors.As(err, &status):
+				result = "http_status"
+				stage += fmt.Sprintf("_%d", status.StatusCode)
+			}
+			return netip.Addr{}, &observationError{result, stage, err}
 		}
 		ip, _, err := ParseCloudflareTrace(body)
 		if err != nil {
-			return netip.Addr{}, err
+			return netip.Addr{}, &observationError{"parse_error", protocol + "parse", err}
 		}
+		ip = ip.Unmap()
 		if identity.IsValid() && identity != ip {
-			return netip.Addr{}, fmt.Errorf("egress identity differs between fresh HTTP protocols")
+			return netip.Addr{}, &observationError{"protocol_mismatch", "alpn_compare", nil}
 		}
 		identity = ip
 	}
 	if entry.Outbound.Load() != out {
-		return netip.Addr{}, fmt.Errorf("node changed during identity observation")
+		return netip.Addr{}, &observationError{"source_changed", "outbound", nil}
 	}
 	return identity, nil
 }

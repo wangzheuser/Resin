@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
@@ -50,11 +52,57 @@ func TestObserveEgressRejectsProtocolDependentIdentity(t *testing.T) {
 			if same && (err != nil || ip.String() != "8.8.8.8") {
 				t.Fatalf("same identity: ip=%s err=%v", ip, err)
 			}
-			if !same && err == nil {
-				t.Fatal("accepted HTTP protocol-dependent identity")
+			if result, stage := ObservationFailure(err); !same && (result != "protocol_mismatch" || stage != "alpn_compare") {
+				t.Fatalf("unexpected identity result=%s stage=%s", result, stage)
 			}
 			if requests.Load() != 2 || ob.dials.Load() != 2 {
 				t.Fatalf("fresh identity observations: requests=%d dials=%d", requests.Load(), ob.dials.Load())
+			}
+		})
+	}
+}
+
+func TestObservationFailureStages(t *testing.T) {
+	for _, tc := range []struct{ result, stage string }{
+		{"parse_error", "http1_parse"},
+		{"http_status", "alpn_http_403"},
+		{"timeout", "http1_dial"},
+		{"canceled", "http1_dial"},
+		{"fetch_error", "http1_tls"},
+	} {
+		t.Run(tc.result, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.result == "parse_error" {
+					fmt.Fprintln(w, "ip=private-hostname")
+				} else if requests.Add(1) == 1 {
+					fmt.Fprintln(w, "ip=8.8.8.8")
+				} else {
+					w.WriteHeader(http.StatusForbidden)
+				}
+			}))
+			defer srv.Close()
+			wrapped := adapter.Outbound(&identityTestOutbound{address: srv.Listener.Addr().String()})
+			entry := node.NewNodeEntry(node.Hash{1}, nil, time.Now(), 1)
+			entry.Outbound.Store(&wrapped)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			timeout, url := time.Second, srv.URL
+			switch tc.result {
+			case "timeout":
+				timeout = 0
+			case "canceled":
+				cancel()
+			case "fetch_error":
+				url = "https://example.test"
+			}
+			_, err := observeEgress(ctx, entry, timeout, url)
+			if result, stage := ObservationFailure(err); result != tc.result || stage != tc.stage {
+				t.Fatalf("result=%s stage=%s err=%v", result, stage, err)
+			}
+			var status *netutil.HTTPStatusError
+			if tc.result == "http_status" && (!errors.As(err, &status) || status.StatusCode != 403) {
+				t.Fatal("lost status cause")
 			}
 		})
 	}

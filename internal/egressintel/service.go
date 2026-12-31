@@ -14,6 +14,7 @@ import (
 	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
+	"github.com/Resinat/Resin/internal/probe"
 	"github.com/Resinat/Resin/internal/state"
 	"github.com/Resinat/Resin/internal/topology"
 )
@@ -143,17 +144,22 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 		ip         netip.Addr
 		dueAt      time.Time
 		lastSample int64
+		renew      bool
 	}
 	var candidates []candidate
+	verified := make(map[netip.Addr]bool)
 	for _, entry := range nodes {
 		ip := entry.GetEgressIP().Unmap()
 		previous := entry.EgressVerification()
-		if previous.Outbound != entry.Outbound.Load() {
+		if previous.IP != ip || previous.Outbound != entry.Outbound.Load() {
 			previous = node.EgressVerification{}
 		}
 		checkAfter := 5 * time.Minute
 		if previous.Stable {
 			checkAfter = platform.EgressVerificationTTL * 3 / 4
+			if now.Before(previous.CheckedAt.Add(platform.EgressVerificationTTL)) {
+				verified[ip] = true
+			}
 		}
 		if now.Before(previous.CheckedAt.Add(checkAfter)) {
 			continue
@@ -169,7 +175,12 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 				}
 			}
 			dueAt := previous.CheckedAt.Add(checkAfter)
-			candidates = append(candidates, candidate{entry, ip, dueAt, entry.LastEgressUpdate.Load()})
+			sample := entry.LastEgressUpdate.Load()
+			// A failed check supersedes the older sample until the next successful probe.
+			if !previous.Stable && !previous.CheckedAt.IsZero() && sample <= previous.CheckedAt.UnixNano() {
+				sample = 0
+			}
+			candidates = append(candidates, candidate{entry, ip, dueAt, sample, previous.Stable})
 			break
 		}
 	}
@@ -179,10 +190,37 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 		}
 		return candidates[left].dueAt.Before(candidates[right].dueAt)
 	})
+	if len(candidates) > verificationBatch {
+		// Keep two oldest jobs, renew due identities, then sample recent distinct exits.
+		batch := make([]candidate, 0, verificationBatch)
+		pending := candidates[:0]
+		for i, item := range candidates {
+			if i < verificationBatch/4 || (item.renew && len(batch) < 3*verificationBatch/4) {
+				batch = append(batch, item)
+				verified[item.ip] = true
+			} else {
+				pending = append(pending, item)
+			}
+		}
+		sort.SliceStable(pending, func(i, j int) bool { return pending[i].lastSample > pending[j].lastSample })
+		duplicates := pending[:0]
+		for _, item := range pending {
+			if verified[item.ip] {
+				duplicates = append(duplicates, item)
+				continue
+			}
+			verified[item.ip] = true
+			batch = append(batch, item)
+			if len(batch) == verificationBatch {
+				break
+			}
+		}
+		candidates = append(batch, duplicates[:verificationBatch-len(batch)]...)
+	}
 	if len(candidates) > 0 {
 		var workers sync.WaitGroup
 		jobs := make(chan candidate, verificationBatch)
-		for _, item := range candidates[:min(len(candidates), verificationBatch)] {
+		for _, item := range candidates {
 			jobs <- item
 		}
 		close(jobs)
@@ -193,22 +231,24 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 						return
 					}
 					outbound := item.entry.Outbound.Load()
+					round := 1
 					observed, err := observe(ctx, item.entry)
-					if err == nil && observed.Unmap() == item.ip && item.entry.Outbound.Load() == outbound {
+					if err == nil && ctx.Err() == nil && observed.Unmap() == item.ip && item.entry.GetEgressIP() == item.ip && item.entry.Outbound.Load() == outbound {
+						round++
 						observed, err = observe(ctx, item.entry)
 					}
 					current, ok := pool.GetEntry(item.entry.Hash)
 					checkedAt := time.Now()
-					stable, result := false, "stable"
+					stable, result, stage := false, "stable", "compare"
 					switch {
 					case ctx.Err() != nil:
 						result = "canceled"
 					case !ok || current != item.entry || outbound == nil || item.entry.Outbound.Load() != outbound || item.entry.GetEgressIP() != item.ip:
 						result = "source_changed"
 					default:
-						stable = err == nil && observed.Unmap() == item.ip
+						stable = round == 2 && err == nil && observed.Unmap() == item.ip
 						if err != nil {
-							result = "probe_error"
+							result, stage = probe.ObservationFailure(err)
 						} else if !stable {
 							result = "ip_mismatch"
 						}
@@ -220,7 +260,7 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 						}
 					}
 					digest := sha256.Sum256([]byte(item.entry.Hash.Hex()))
-					log.Printf("[egress_verify] node=%x stable=%t result=%s checked=%s", digest[:6], stable, result, checkedAt.UTC().Format(time.RFC3339Nano))
+					log.Printf("[egress_verify] node=%x stable=%t result=%s round=%d stage=%s checked=%s", digest[:6], stable, result, round, stage, checkedAt.UTC().Format(time.RFC3339Nano))
 				}
 			})
 		}

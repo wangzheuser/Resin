@@ -346,3 +346,53 @@ func TestScanRechecksSameIPOutboundOwnerImmediately(t *testing.T) {
 		t.Fatalf("fresh old-owner timestamp suppressed immediate recheck: calls=%d", calls.Load())
 	}
 }
+
+func TestScanBalancesRenewalBacklogAndRecentDistinctSamples(t *testing.T) {
+	s := &Service{}
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{MaxLatencyTableEntries: 4, MaxConsecutiveFailures: func() int { return 3 }})
+	plat := platform.NewPlatform("test", "ByIP", nil, nil)
+	plat.AllocationPolicy = platform.AllocationPolicyPreferUnusedIP
+	pool.RegisterPlatform(plat)
+	now := time.Now()
+	add := func(id byte, address string, age time.Duration) *node.NodeEntry {
+		hash := node.Hash{id}
+		pool.AddNodeFromSub(hash, nil, "sub")
+		entry, _ := pool.GetEntry(hash)
+		out := testutil.NewNoopOutbound()
+		entry.Outbound.Store(&out)
+		entry.SetEgressIP(netip.MustParseAddr(address))
+		entry.LastEgressUpdate.Store(now.Add(-age).UnixNano())
+		pool.RecordResult(hash, true)
+		return entry
+	}
+	oldest := add(1, "1.0.0.1", 48*time.Hour)
+	for i := byte(2); i <= 20; i++ {
+		add(i, "1.0.0.1", 24*time.Hour)
+	}
+	renew := add(21, "8.8.8.8", time.Hour)
+	renew.RecordEgressVerification(renew.GetEgressIP(), now.Add(-50*time.Minute), true)
+	fresh := add(22, "1.1.1.1", 15*time.Minute)
+	for i := byte(23); i <= 40; i++ {
+		add(i, "8.8.4.4", time.Second)
+	}
+	recovered := add(41, "1.1.1.2", 10*time.Minute)
+	recovered.RecordEgressVerification(recovered.GetEgressIP(), now.Add(-20*time.Minute), false)
+	for i := byte(42); i <= 50; i++ {
+		failed := add(i, fmt.Sprintf("8.8.4.%d", i), 7*time.Minute)
+		failed.RecordEgressVerification(failed.GetEgressIP(), now.Add(-6*time.Minute), false)
+	}
+	var calls atomic.Int32
+	s.scan(context.Background(), pool, func(_ context.Context, entry *node.NodeEntry) (netip.Addr, error) {
+		calls.Add(1)
+		return entry.GetEgressIP(), nil
+	}, nil)
+	if calls.Load() != 2*verificationBatch {
+		t.Fatalf("observations=%d", calls.Load())
+	}
+	for _, entry := range []*node.NodeEntry{oldest, renew, fresh, recovered} {
+		v := entry.EgressVerification()
+		if !v.Stable || v.CheckedAt.Before(now) {
+			t.Errorf("missed node %d", entry.Hash[0])
+		}
+	}
+}
