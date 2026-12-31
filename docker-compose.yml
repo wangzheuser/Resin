@@ -6,6 +6,11 @@ services:
     # image: ghcr.io/resinat/resin:latest  # 注释掉官方镜像，使用本地构建
     container_name: resin
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     environment:
       RESIN_AUTH_VERSION: ${RESIN_AUTH_VERSION}
       RESIN_ADMIN_TOKEN: ${RESIN_ADMIN_TOKEN}

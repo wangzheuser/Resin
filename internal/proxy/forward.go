@@ -449,10 +449,7 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			if attempt > 0 {
 				p.router.RecordFailoverCanceled()
 			}
-			// context.Canceled — skip health recording, close silently.
-			// Request ended due to client-side cancellation before upstream
-			// response; treat as net-ok in request log semantics.
-			lifecycle.setNetOK(true)
+			lifecycle.markCanceled()
 			return
 		}
 		if hasRoute && attempted && !localTransportFailure(err) {
@@ -568,6 +565,11 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 		account,
 		target,
 	)
+	if lifecycle.finished.ConnectTimings[PhaseRoute].Observed {
+		lifecycle.finished.ConnectTargetHash = routing.RouteLogHash(netutil.ExtractDomain(strings.ToLower(target)))
+		lifecycle.finished.ConnectPrepared = prepare.session != nil
+		lifecycle.finished.ConnectFailover = prepare.failover
+	}
 	if prepare.route.PlatformID != "" {
 		lifecycle.setRouteResult(prepare.route)
 		defer func() {
@@ -589,8 +591,7 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 			lifecycle.setHTTPStatus(prepare.proxyErr.HTTPCode)
 			writeProxyError(w, prepare.proxyErr)
 		} else if prepare.canceled {
-			lifecycle.finished.TunnelOutcome = "canceled"
-			lifecycle.setNetOK(true)
+			lifecycle.markCanceled()
 		}
 		return
 	}

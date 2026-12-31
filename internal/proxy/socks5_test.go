@@ -913,8 +913,8 @@ func TestSocks5Inbound_BaseContextCancelCancelsPrepareDial(t *testing.T) {
 
 	select {
 	case logEv := <-emitter.logCh:
-		if !logEv.NetOK {
-			t.Fatal("base-context-canceled SOCKS5 CONNECT should log net_ok=true")
+		if logEv.NetOK || logEv.UpstreamStage != "client_cancel" {
+			t.Fatal("base-context-canceled SOCKS5 CONNECT should be marked canceled, not successful")
 		}
 		if logEv.ProxyType != ProxyTypeSocks5Forward {
 			t.Fatalf("ProxyType: got %d, want %d", logEv.ProxyType, ProxyTypeSocks5Forward)

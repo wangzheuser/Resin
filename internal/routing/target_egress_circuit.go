@@ -43,16 +43,17 @@ type failedLeaseEgress struct {
 
 // TargetEgressStats is the current in-memory target-egress circuit snapshot.
 type TargetEgressStats struct {
-	DeferredHandshakeNodes int
-	FailoverCanceled       uint64
-	ShadowWindows          uint64
-	ShadowHits             uint64
-	ShadowNetOK            uint64
-	ShadowNoIngress        uint64
-	Open                   int
-	FailoverAttempts       uint64
-	FailoverSuccesses      uint64
-	FailoverFailures       uint64
+	DeferredHandshakeNodes                          int
+	CircuitOpens, CircuitResets, CircuitExpirations uint64
+	FailoverCanceled                                uint64
+	ShadowWindows                                   uint64
+	ShadowHits                                      uint64
+	ShadowNetOK                                     uint64
+	ShadowNoIngress                                 uint64
+	Open                                            int
+	FailoverAttempts                                uint64
+	FailoverSuccesses                               uint64
+	FailoverFailures                                uint64
 }
 
 type handshakeKey struct {
@@ -124,26 +125,27 @@ type targetScope struct {
 }
 
 type targetEgressCircuitTracker struct {
-	successes         map[targetScope]map[netip.Addr]time.Time
-	successCount      int
-	nextSuccessPrune  time.Time
-	hasDeferred       atomic.Bool
-	handshakes        map[handshakeKey]time.Time
-	mu                sync.Mutex
-	now               func() time.Time
-	maxEntries        int
-	entries           map[targetEgressCircuitKey]targetEgressCircuitState
-	failedLeases      map[string]failedLeaseEgress
-	failoverAttempts  uint64
-	failoverSuccesses uint64
-	failoverFailures  uint64
-	failoverCanceled  uint64
-	shadow            map[targetEgressCircuitKey]shadowFailures
-	shadowWindows     uint64
-	shadowHits        uint64
-	shadowNetOK       uint64
-	shadowNoIngress   uint64
-	lastShadowPrune   time.Time
+	successes                                       map[targetScope]map[netip.Addr]time.Time
+	successCount                                    int
+	nextSuccessPrune                                time.Time
+	hasDeferred                                     atomic.Bool
+	handshakes                                      map[handshakeKey]time.Time
+	mu                                              sync.Mutex
+	now                                             func() time.Time
+	maxEntries                                      int
+	entries                                         map[targetEgressCircuitKey]targetEgressCircuitState
+	failedLeases                                    map[string]failedLeaseEgress
+	circuitOpens, circuitResets, circuitExpirations uint64
+	failoverAttempts                                uint64
+	failoverSuccesses                               uint64
+	failoverFailures                                uint64
+	failoverCanceled                                uint64
+	shadow                                          map[targetEgressCircuitKey]shadowFailures
+	shadowWindows                                   uint64
+	shadowHits                                      uint64
+	shadowNetOK                                     uint64
+	shadowNoIngress                                 uint64
+	lastShadowPrune                                 time.Time
 }
 
 // newTargetEgressCircuitTracker creates a bounded process-local circuit tracker.
@@ -276,14 +278,17 @@ func (t *targetEgressCircuitTracker) recordFailure(platformID string, egressIP n
 		state.failureCount = 0
 		state.windowStart = time.Time{}
 		opened = true
-		log.Printf(
-			"target_egress_circuit action=open platform_id=%s target_domain=%s egress_hash=%s seconds=%d failure_kind=%s",
-			platformID,
-			key.targetDomain,
-			hashEgressIP(egressIP),
-			int(targetEgressOpenDuration.Seconds()),
-			failureKind,
-		)
+		t.circuitOpens++
+		if SampleRouteLog(t.circuitOpens) {
+			log.Printf(
+				"target_egress_circuit action=open platform_hash=%s target_hash=%s egress_hash=%s seconds=%d failure_kind=%s",
+				RouteLogHash(platformID),
+				RouteLogHash(key.targetDomain),
+				RouteLogHash(egressIP.String()),
+				int(targetEgressOpenDuration.Seconds()),
+				failureKind,
+			)
+		}
 	}
 	t.entries[key] = state
 	t.enforceBoundLocked(now)
@@ -336,13 +341,17 @@ func (t *targetEgressCircuitTracker) recordSuccess(platformID string, egressIP n
 		}
 		m[egressIP] = now.Add(targetEgressOpenDuration)
 	}
-	t.mu.Unlock()
 	if existed {
+		t.circuitResets++
+	}
+	resets := t.circuitResets
+	t.mu.Unlock()
+	if existed && SampleRouteLog(resets) {
 		log.Printf(
-			"target_egress_circuit action=reset platform_id=%s target_domain=%s egress_hash=%s",
-			platformID,
-			key.targetDomain,
-			hashEgressIP(egressIP),
+			"target_egress_circuit action=reset platform_hash=%s target_hash=%s egress_hash=%s",
+			RouteLogHash(platformID),
+			RouteLogHash(key.targetDomain),
+			RouteLogHash(egressIP.String()),
 		)
 	}
 }
@@ -366,12 +375,15 @@ func (t *targetEgressCircuitTracker) isOpenDomain(platformID string, egressIP ne
 		state.failureCount = 0
 		state.windowStart = time.Time{}
 		t.entries[key] = state
-		log.Printf(
-			"target_egress_circuit action=expire platform_id=%s target_domain=%s egress_hash=%s",
-			platformID,
-			key.targetDomain,
-			hashEgressIP(egressIP),
-		)
+		t.circuitExpirations++
+		if SampleRouteLog(t.circuitExpirations) {
+			log.Printf(
+				"target_egress_circuit action=expire platform_hash=%s target_hash=%s egress_hash=%s",
+				RouteLogHash(platformID),
+				RouteLogHash(key.targetDomain),
+				RouteLogHash(egressIP.String()),
+			)
+		}
 		return false
 	}
 	t.entries[key] = state
@@ -417,10 +429,11 @@ func (t *targetEgressCircuitTracker) snapshot() TargetEgressStats {
 	return TargetEgressStats{
 		DeferredHandshakeNodes: len(t.handshakes),
 		Open:                   open,
-		FailoverAttempts:       t.failoverAttempts,
-		FailoverSuccesses:      t.failoverSuccesses,
-		FailoverFailures:       t.failoverFailures,
-		FailoverCanceled:       t.failoverCanceled, ShadowWindows: t.shadowWindows, ShadowHits: t.shadowHits, ShadowNetOK: t.shadowNetOK, ShadowNoIngress: t.shadowNoIngress,
+		CircuitOpens:           t.circuitOpens, CircuitResets: t.circuitResets, CircuitExpirations: t.circuitExpirations,
+		FailoverAttempts:  t.failoverAttempts,
+		FailoverSuccesses: t.failoverSuccesses,
+		FailoverFailures:  t.failoverFailures,
+		FailoverCanceled:  t.failoverCanceled, ShadowWindows: t.shadowWindows, ShadowHits: t.shadowHits, ShadowNetOK: t.shadowNetOK, ShadowNoIngress: t.shadowNoIngress,
 	}
 }
 
@@ -489,8 +502,11 @@ func targetEgressKey(platformID string, egressIP netip.Addr, target string) targ
 	}
 }
 
-func hashEgressIP(ip netip.Addr) string {
-	sum := sha256.Sum256([]byte(ip.String()))
+// SampleRouteLog keeps related messages for the same decision together.
+func SampleRouteLog(sequence uint64) bool { return sequence <= 4 || sequence%64 == 0 }
+
+func RouteLogHash(value string) string {
+	sum := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(sum[:6])
 }
 

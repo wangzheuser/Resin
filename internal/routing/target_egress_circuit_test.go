@@ -152,8 +152,17 @@ func TestTargetEgressCircuitLogDoesNotExposeRawIP(t *testing.T) {
 
 	tracker.recordFailure("plat", ip, "llm.atxp.ai", "timeout")
 	tracker.recordFailure("plat", ip, "llm.atxp.ai", "timeout")
-	if strings.Contains(output.String(), ip.String()) {
+	if strings.Contains(output.String(), ip.String()) || strings.Contains(output.String(), "atxp.ai") {
 		t.Fatalf("log leaked raw egress IP: %s", output.String())
+	}
+	for range 63 {
+		now = now.Add(targetEgressOpenDuration + time.Second)
+		tracker.recordSuccess("plat", ip, "llm.atxp.ai")
+		tracker.recordFailure("plat", ip, "llm.atxp.ai", "timeout")
+		tracker.recordFailure("plat", ip, "llm.atxp.ai", "timeout")
+	}
+	if got := tracker.snapshot(); got.CircuitOpens != 64 || got.CircuitResets != 63 || strings.Count(output.String(), "action=open") != 5 || strings.Count(output.String(), "action=reset") != 4 {
+		t.Fatalf("sampling changed counts: %+v", got)
 	}
 	if !strings.Contains(output.String(), "egress_hash=") {
 		t.Fatalf("log did not include egress hash: %s", output.String())

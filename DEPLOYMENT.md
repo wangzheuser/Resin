@@ -255,3 +255,24 @@ docker tag resin-local-rollback:resin-resource-optimization-20261210 resin:dev-6
 - 续接复核（北京时间 21:55 至 22:00）：US2 容器 `b58c31154ddd`、US 容器 `9d554dfd49d1` 均 running/healthy、restart=0、OOM=false；healthz、全局 readyz、使用实际 `platform_id` 的 Default readyz 均为 200，Compose 配置检查通过。采样内存 US2 `190.9 MiB`、US `199.5 MiB`，CPU 分别 `0.88%`、`1.67%`；两台拨号闸门当前 orphaned=0、waiting=0、busy_total=0。自本次启动以来 panic/fatal/OOM/SQLite locked/LOCAL_RESOURCE_EXHAUSTED 日志计数均为 0。
 - 本次独立真实补验：US HTTPS CONNECT `2/2`、出口匹配 `2/2`；US2 HTTPS CONNECT `2/2`、出口匹配 `1/2`。US2 复现此前已知的 P1 出口记录一致性问题，不能将 P0 发布完成解释为该问题已解决；两批样本分别保留，不以原会话 6/6 覆盖本次错配。尚未完成 24 至 48 小时稳定性验收，既有非 lite gRPC/multiplex 残余路径未在本批修改。
 - 清理：原会话已删除两台 Resin 的全部历史及本次 `backups/` 内容、`incoming/` 镜像归档和旧 Resin 镜像标签；本次确认两个目录均为空、Resin 镜像仅保留当前固定标签。另核对并逐台删除 `/tmp/resin-0e266725-linux-amd64.tar`（各 `28,953,088` 字节），均为无打开文件描述符、无容器挂载引用的旧镜像归档，独立读取确认已移除。本节替代此前远端备份和旧镜像仍保留的描述；原数据卷继续保留。现在回退程序需要从旧提交重新构建或加载镜像并调整 Compose 镜像引用，已删除的历史数据库备份不能用于恢复。
+
+## 本机构建与连接诊断
+
+本机 Compose 的 Resin 服务使用 `json-file`，单个文件轮转阈值为 20 MiB，最多保留 3 个文件。变更日志选项需重建容器。数据库请求明细沿用原保留策略。路由决策和切换明细共享决策编号，记录前 4 个及此后每 64 个中的 1 个。出口熔断的打开、重置、到期分别按同一比例采样。统计使用管理接口 `GET /api/v1/metrics/snapshots/node-pool` 的累计计数，采样日志仅用于排查个例。
+
+看板的 `routed_connect` 统计本次进程启动以来已经结束、进入平台路由的 HTTP CONNECT，排除直连绕过、普通 HTTP 和 SOCKS5。首拨和次拨以对应实际拨号次数为分母，成功要求完成必要的协议握手。最终拨号成功率为首拨成功加次拨成功除以首拨次数。故障切换成功率为次拨成功除以触发切换次数，找不到可用备选也计入分母。双向正常传输和建连取消均以全部结束请求为分母。CONNECT 200 之后发生单向、无回包、客户端中断或策略关闭，均不计为双向正常。隧道内业务结果需另验。响应前取消在新请求日志中记为 `client_cancel` 和 `net_ok=false`，不处罚节点，历史数据保留原口径。
+
+目标取小写主域（eTLD+1）或 IP 的 SHA-256 前 12 个十六进制字符。前 128 个目标单列，其余计入 `other`。当前已验证独立出口按健康、已启用节点去重，要求地址和出站实例仍与有效期内的稳定样本匹配，具体平台还可能有额外过滤条件。
+
+本机镜像构建可显式传入 `VERSION`、`GIT_COMMIT` 和 `BUILD_TIME`。在干净的 PowerShell 工作区可用以下命令构建，构建后按原 Compose 项目和覆盖文件重建单个服务，并核对 `GET /api/v1/system/info`。
+
+```powershell
+$revision = git rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve HEAD' }
+$changes = git status --porcelain
+if ($LASTEXITCODE -ne 0 -or $changes) { throw 'A clean working tree is required to label the image with HEAD' }
+$stamp = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+docker compose build --build-arg "GIT_COMMIT=$revision" --build-arg "BUILD_TIME=$stamp" resin
+```
+
+省略提交号时，Dockerfile 自动生成 `source-<sha256>`，涵盖 Go 模块文件、后端源码目录、第三方源码和嵌入的前端产物。该值只标识这些输入，不能用于 Git 检出。省略时间时采用编译层执行时的 UTC 时间，命中缓存可能复用该时间。

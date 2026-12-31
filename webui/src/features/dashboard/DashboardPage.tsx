@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Gauge, Layers, Server, Shield, Waves } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import { Area, Bar, BarChart, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { connectRates } from "./connect";
 import { Badge } from "../../components/ui/Badge";
 import { Card } from "../../components/ui/Card";
 import { Select } from "../../components/ui/Select";
@@ -879,6 +880,11 @@ export function DashboardPage() {
 
   const snapshotNodePool = globalData?.snapshot_node_pool;
   const metric = (value?: number) => typeof value === "number" && Number.isFinite(value) ? formatCount(value) : t("未提供");
+  const connect = snapshotNodePool?.routed_connect;
+  const rates = connect && connectRates(connect);
+  const targets = Object.entries(connect?.targets ?? {}).sort((a, b) => b[1].requests - a[1].requests);
+  const rateText = ([ok, total]: readonly [number, number]) =>
+    total > 0 ? `${formatPercent(ok / total)} (${formatCount(ok)}/${formatCount(total)})` : t("暂无样本");
   const outcomes = snapshotNodePool?.tunnel_outcomes;
   const outcome = (name: string) => metric(outcomes ? outcomes[name] ?? 0 : undefined);
   const uniqueHealthyEgressIPs = snapshotNodePool?.healthy_egress_ip_count ?? 0;
@@ -969,6 +975,38 @@ export function DashboardPage() {
         </Card>
       </div>
 
+      {rates && (
+        <Card className="dashboard-panel">
+          <div className="dashboard-panel-header">
+            <h3>{t("CONNECT 建连与传输")}</h3>
+            <p>{t("当前实例启动后结束的 HTTP CONNECT 请求，仅含平台路由。")}</p>
+          </div>
+          <dl className="connect-rates">
+            <div><dt>{t("首拨成功率")}</dt><dd>{rateText(rates.first)}</dd></div>
+            <div><dt>{t("故障切换成功率")}</dt><dd>{rateText(rates.failover)}</dd></div>
+            <div><dt>{t("次拨成功率")}</dt><dd>{rateText(rates.second)}</dd></div>
+            <div><dt>{t("最终拨号成功率")}</dt><dd>{rateText(rates.final)}</dd></div>
+            <div><dt>{t("双向正常传输率")}</dt><dd>{rateText(rates.transfer)}</dd></div>
+            <div><dt>{t("客户端取消率")}</dt><dd>{rateText(rates.canceled)}</dd></div>
+          </dl>
+          <div className="dashboard-summary-inline">{t("拨号按实际发起次数计算，切换包含未找到备用出口的请求。双向传输和建连取消按全部结束请求计算。")}</div>
+          {targets.length > 0 && (
+            <details>
+              <summary>{t("目标双向正常传输率")}</summary>
+              <p className="dashboard-summary-inline">{t("按目标主域或 IP 的摘要分组，最多单列 128 个目标。")}</p>
+              <dl className="connect-rates">
+                {targets.map(([target, stats]) => (
+                  <div key={target}>
+                    <dt>{target === "other" ? t("其余目标") : target}</dt>
+                    <dd>{rateText([stats.bidirectional, stats.requests])}</dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
+          )}
+        </Card>
+      )}
+
       <Card className="dashboard-panel">
         <div className="dashboard-panel-header">
           <h3>{t("连接与出口诊断")}</h3>
@@ -983,6 +1021,7 @@ export function DashboardPage() {
         </div>
         <div className="dashboard-summary-inline">
           <span>{t("待补测 / 过期节点")} {metric(snapshotNodePool?.egress_due_nodes)} / {metric(snapshotNodePool?.egress_expired_nodes)}</span>
+          <span>{t("已验证独立出口")} {metric(snapshotNodePool?.verified_egress_ip_count)}</span>
           <span>{t("仅有过期样本的出口")} {metric(snapshotNodePool?.egress_expired_only_ips)}</span>
           <span>{t("近 15 分钟补测成功节点")} {metric(snapshotNodePool?.egress_rechecked_nodes_15m)}</span>
           <span>{t("无回包")} {outcome("no_reply")}</span>

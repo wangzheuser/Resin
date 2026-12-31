@@ -19,17 +19,21 @@ func ValidateEgressFilter(filter model.EgressFilter) error {
 	return nil
 }
 
+// VerifiedEgress binds the verification to the current address and outbound.
+func VerifiedEgress(entry *node.NodeEntry, ip netip.Addr, now time.Time) bool {
+	if entry == nil || !ip.IsValid() || entry.GetEgressIP() != ip {
+		return false
+	}
+	v := entry.EgressVerification()
+	return v.IP == ip && v.Outbound == entry.Outbound.Load() && v.Stable &&
+		now.Before(v.CheckedAt.Add(EgressVerificationTTL))
+}
+
 func (p *Platform) AllowsEgress(entry *node.NodeEntry, ip netip.Addr) bool {
 	if !p.EgressFilter.Active() && !p.AllocationPolicy.ByIP() {
 		return true
 	}
-	if entry == nil || !ip.IsValid() || entry.GetEgressIP() != ip {
-		return false
-	}
-	now := time.Now()
-	verification := entry.EgressVerification()
-	if verification.IP != ip || verification.Outbound != entry.Outbound.Load() || !verification.Stable ||
-		!now.Before(verification.CheckedAt.Add(EgressVerificationTTL)) {
+	if !VerifiedEgress(entry, ip, time.Now()) {
 		return false
 	}
 	if !p.EgressFilter.Active() {

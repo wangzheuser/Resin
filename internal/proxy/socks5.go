@@ -155,8 +155,7 @@ func (s *Socks5Inbound) ServeConnContext(baseCtx context.Context, conn net.Conn)
 			}
 			_ = writeSocks5Reply(conn, replyCode, nil)
 		} else if prepare.canceled {
-			lifecycle.finished.TunnelOutcome = "canceled"
-			lifecycle.setNetOK(true)
+			lifecycle.markCanceled()
 		}
 		return
 	}

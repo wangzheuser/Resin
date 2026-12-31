@@ -284,8 +284,8 @@ func TestForwardProxy_E2EHTTPClientCanceledBeforeResponse(t *testing.T) {
 
 	select {
 	case logEv := <-emitter.logCh:
-		if !logEv.NetOK {
-			t.Fatal("client-canceled forward HTTP should log net_ok=true")
+		if logEv.NetOK || logEv.UpstreamStage != "client_cancel" {
+			t.Fatal("client-canceled forward HTTP should be marked canceled, not successful")
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("expected forward log event")
@@ -463,8 +463,8 @@ func TestReverseProxy_E2EClientCanceledBeforeResponse(t *testing.T) {
 
 	select {
 	case logEv := <-emitter.logCh:
-		if !logEv.NetOK {
-			t.Fatal("client-canceled reverse request should log net_ok=true")
+		if logEv.NetOK || logEv.UpstreamStage != "client_cancel" {
+			t.Fatal("client-canceled reverse request should be marked canceled, not successful")
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("expected reverse log event")
@@ -933,8 +933,8 @@ func TestForwardProxy_CONNECTClientCanceledBeforeResponse(t *testing.T) {
 
 	select {
 	case logEv := <-emitter.logCh:
-		if !logEv.NetOK {
-			t.Fatal("client-canceled CONNECT should log net_ok=true")
+		if logEv.NetOK || logEv.UpstreamStage != "client_cancel" {
+			t.Fatal("client-canceled CONNECT should be marked canceled, not successful")
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("expected CONNECT log event")

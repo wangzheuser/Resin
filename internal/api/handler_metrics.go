@@ -459,9 +459,10 @@ func HandleHistoryLeaseLifetime(mgr *metrics.Manager) http.Handler {
 
 func addEgressAgeStats(response map[string]any, stats metrics.RuntimeStatsProvider, platformID string) {
 	if provider, ok := stats.(interface {
-		EgressAgeStats(string) (int, int, int, int)
+		EgressAgeStats(string) (int, int, int, int, int)
 	}); ok {
-		due, expired, only, rechecked := provider.EgressAgeStats(platformID)
+		due, expired, only, rechecked, verified := provider.EgressAgeStats(platformID)
+		response["verified_egress_ip_count"] = verified
 		response["egress_rechecked_nodes_15m"] = rechecked
 		response["egress_due_nodes"] = due
 		response["egress_expired_nodes"] = expired
@@ -503,6 +504,7 @@ func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
 		response["lease_samples_incomplete"] = partial
 
 		response["tunnel_outcomes"] = mgr.TunnelOutcomes()
+		response["routed_connect"] = mgr.ConnectStats()
 		response["connect_phases"] = mgr.ConnectPhaseStats()
 		response["dial_gate"] = netutil.DefaultDialGateSnapshot()
 		if p, ok := mgr.LiveStats().(interface {
@@ -520,6 +522,9 @@ func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
 		}); ok {
 			v := targetStats.TargetEgressCircuitStats()
 			response["target_egress_circuit_open"] = v.Open
+			response["target_egress_opens_total"] = v.CircuitOpens
+			response["target_egress_resets_total"] = v.CircuitResets
+			response["target_egress_expirations_total"] = v.CircuitExpirations
 			response["handshake_deferred_nodes"] = v.DeferredHandshakeNodes
 			response["route_failover_attempts"] = v.FailoverAttempts
 			response["route_failover_successes"] = v.FailoverSuccesses

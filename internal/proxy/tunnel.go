@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"io"
 	"log"
 	"net"
@@ -48,6 +46,7 @@ type tunnelPrepareResult struct {
 	upstreamStage string
 	upstreamErr   error
 	canceled      bool
+	failover      bool
 }
 
 type tunnelRelayResult struct {
@@ -158,7 +157,7 @@ func prepareConnectTunnel(
 	platformName string,
 	account string,
 	target string,
-) tunnelPrepareResult {
+) (result tunnelPrepareResult) {
 	decisionID := dialDecisionID.Add(1)
 	ctx, cancel := netutil.ApplyDialDeadline(ctx)
 	defer cancel()
@@ -204,7 +203,7 @@ func prepareConnectTunnel(
 
 		observation := deps.router.BeginDialShadow(routed.Route)
 		alternatives := -1
-		if decisionID%64 == 0 {
+		if routing.SampleRouteLog(decisionID) {
 			alternatives = deps.router.EligibleAlternatives(routed.Route, netutil.ExtractDomain(target), excludedEgressIPs)
 		}
 		if deps.onRoute != nil {
@@ -349,6 +348,8 @@ func prepareConnectTunnel(
 				initialUpstreamErr = err
 				excludedEgressIPs[routed.Route.EgressIP] = struct{}{}
 				deps.router.RecordRouteFailover(nil)
+				// Count a switch even when the replacement route cannot be acquired.
+				defer func() { result.failover = true }()
 				logRouteFailover("retry", initialRoute, routing.RouteResult{}, target, detail.Kind, decisionID)
 				attempt++
 				reselected = false
@@ -372,9 +373,7 @@ func prepareConnectTunnel(
 			logRouteFailover("success", initialRoute, routed.Route, target, "", decisionID)
 		}
 
-		if decisionID%64 == 0 || observation.Suspect {
-			logDialDecision(decisionID, attempt, routed.Route, "prepared", "", observation.Suspect, alternatives)
-		}
+		logDialDecision(decisionID, attempt, routed.Route, "prepared", "", observation.Suspect, alternatives)
 		recordResult := func(ok bool, failureKind string, targetFailure bool) {
 			recordPassiveResultAsync(deps.health, routed.Route, ok)
 			if ok {
@@ -415,7 +414,7 @@ func prepareConnectTunnel(
 			session: &preparedTunnel{
 				observeResult: func(ok, noReply bool) {
 					observation.Finish(ok, "", noReply)
-					if noReply && (decisionID%64 == 0 || observation.Suspect) {
+					if noReply {
 						logDialDecision(decisionID, attempt, routed.Route, "relay", "no_reply", observation.Suspect, alternatives)
 					}
 				},
@@ -460,22 +459,23 @@ func prepareDirectConnectTunnel(ctx context.Context, deps tunnelDeps, target str
 }
 
 func logDialDecision(id uint64, attempt int, route routing.RouteResult, stage, kind string, suspect bool, alternatives int) {
-	log.Printf("route_decision id=%d attempt=%d platform_hash=%s node_hash=%s egress_hash=%s lease_created=%t load_known=%t load=%d fallback=%q stage=%s failure_kind=%s suspect=%t eligible_alternatives=%d", id, attempt, hashText(route.PlatformID), hashText(route.NodeHash.Hex()), hashRouteEgress(route.EgressIP), route.LeaseCreated, route.SelectionMeasured, route.SelectionLoad, route.SelectionFallback, stage, kind, suspect, alternatives)
+	if !routing.SampleRouteLog(id) {
+		return
+	}
+	log.Printf("route_decision id=%d attempt=%d platform_hash=%s node_hash=%s egress_hash=%s lease_created=%t load_known=%t load=%d fallback=%q stage=%s failure_kind=%s suspect=%t eligible_alternatives=%d", id, attempt, routing.RouteLogHash(route.PlatformID), routing.RouteLogHash(route.NodeHash.Hex()), hashRouteEgress(route.EgressIP), route.LeaseCreated, route.SelectionMeasured, route.SelectionLoad, route.SelectionFallback, stage, kind, suspect, alternatives)
 }
-func hashText(s string) string { sum := sha256.Sum256([]byte(s)); return hex.EncodeToString(sum[:6]) }
-func logRouteFailover(action string, initial, final routing.RouteResult, target, failureKind string, ids ...uint64) {
-	var id uint64
-	if len(ids) > 0 {
-		id = ids[0]
+func logRouteFailover(action string, initial, final routing.RouteResult, target, failureKind string, id uint64) {
+	if !routing.SampleRouteLog(id) {
+		return
 	}
 	log.Printf(
-		"route_failover id=%d platform_hash=%s action=%s initial_node_hash=%s initial_egress_hash=%s final_node_hash=%s final_egress_hash=%s target_domain=%s failure_kind=%s",
-		id, hashText(initial.PlatformID), action,
-		initial.NodeHash.Hex(),
+		"route_failover id=%d platform_hash=%s action=%s initial_node_hash=%s initial_egress_hash=%s final_node_hash=%s final_egress_hash=%s target_hash=%s failure_kind=%s",
+		id, routing.RouteLogHash(initial.PlatformID), action,
+		routing.RouteLogHash(initial.NodeHash.Hex()),
 		hashRouteEgress(initial.EgressIP),
-		final.NodeHash.Hex(),
+		routing.RouteLogHash(final.NodeHash.Hex()),
 		hashRouteEgress(final.EgressIP),
-		netutil.ExtractDomain(target),
+		routing.RouteLogHash(netutil.ExtractDomain(target)),
 		failureKind,
 	)
 }
@@ -484,8 +484,7 @@ func hashRouteEgress(ip netip.Addr) string {
 	if !ip.IsValid() {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(ip.String()))
-	return hex.EncodeToString(sum[:6])
+	return routing.RouteLogHash(ip.String())
 }
 
 func pumpPreparedTunnel(

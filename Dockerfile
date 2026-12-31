@@ -27,7 +27,14 @@ ARG VERSION=dev
 ARG GIT_COMMIT=unknown
 ARG BUILD_TIME=unknown
 
-RUN CGO_ENABLED=0 go build -trimpath -tags "with_quic with_wireguard with_grpc with_utls with_gvisor" \
+# Local build contexts exclude .git. Fingerprint the build inputs when no revision was supplied.
+RUN set -eu -o pipefail; \
+  if [ "$GIT_COMMIT" = unknown ] || [ -z "$GIT_COMMIT" ]; then \
+    digest="$(find go.mod go.sum cmd internal third_party webui/embed.go webui/dist -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)"; \
+    GIT_COMMIT="source-${digest%% *}"; \
+  fi; \
+  if [ "$BUILD_TIME" = unknown ] || [ -z "$BUILD_TIME" ]; then BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; fi; \
+  CGO_ENABLED=0 go build -trimpath -tags "with_quic with_wireguard with_grpc with_utls with_gvisor" \
   -ldflags="-s -w \
   -X github.com/Resinat/Resin/internal/buildinfo.Version=${VERSION} \
   -X github.com/Resinat/Resin/internal/buildinfo.GitCommit=${GIT_COMMIT} \

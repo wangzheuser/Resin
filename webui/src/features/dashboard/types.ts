@@ -102,7 +102,21 @@ export type EgressAgeStats = {
   egress_expired_only_ips?: number;
 };
 
+export type RoutedConnectStats = {
+  requests: number;
+  first_dials: number;
+  first_ok: number;
+  failovers: number;
+  second_dials: number;
+  second_ok: number;
+  bidirectional: number;
+  canceled: number;
+  targets?: Record<string, { requests: number; bidirectional: number }>;
+};
+
 export type SnapshotNodePool = EgressAgeStats & {
+  verified_egress_ip_count?: number;
+  routed_connect?: RoutedConnectStats;
   inbound_limit?: number;
   inbound_admitted_current?: number;
   inbound_admitted_peak?: number;

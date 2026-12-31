@@ -388,6 +388,9 @@ func TestMetricsHandlers_SnapshotNodePool_IncludesHealthyEgressIPCount(t *testin
 	if body["inbound_limit"] != float64(256) || body["inbound_admitted_peak"] != float64(123) || body["inbound_rejected_limit_total"] != float64(4) || body["lease_samples_dropped_total"] != float64(0) {
 		t.Fatal("missing runtime counters")
 	}
+	if stats, ok := body["routed_connect"].(map[string]any); !ok || stats["requests"] != float64(0) {
+		t.Fatalf("routed_connect: %v", body["routed_connect"])
+	}
 	if body["healthy_egress_ip_count"] != float64(4) {
 		t.Fatalf("healthy_egress_ip_count: got %v, want 4", body["healthy_egress_ip_count"])
 	}

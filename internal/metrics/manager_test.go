@@ -3,6 +3,7 @@ package metrics
 import (
 	"encoding/json"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -294,5 +295,36 @@ func TestFlushBucket_RetainsPendingTaskUntilRepoRecovers(t *testing.T) {
 	}
 	if platformTotal != 2 {
 		t.Fatalf("platform latency sample count: got %d, want 2", platformTotal)
+	}
+}
+
+func TestConnectStatsSeparateDialSwitchAndTransfer(t *testing.T) {
+	m := new(Manager)
+	for _, c := range []struct {
+		first, switched, second, prepared bool
+		outcome                           string
+	}{
+		{true, false, false, true, "bidirectional"},
+		{true, true, true, true, "no_reply"},
+		{true, true, false, false, "dial_error"},
+		{true, true, true, false, "dial_timeout"},
+		{true, false, false, false, "canceled"},
+		{false, false, false, false, "other"},
+	} {
+		times := new(proxy.ConnectTimings)
+		times[proxy.PhaseDialFirst].Observed = c.first
+		times[proxy.PhaseDialSecond].Observed = c.second
+		m.recordConnect(proxy.RequestFinishedEvent{ConnectTimings: times, ConnectTargetHash: "abc", ConnectPrepared: c.prepared, ConnectFailover: c.switched, TunnelOutcome: c.outcome})
+	}
+	s := m.ConnectStats()
+	if s.Requests != 6 || s.FirstDials != 5 || s.FirstOK != 1 || s.Failovers != 3 || s.SecondDials != 2 || s.SecondOK != 1 || s.Bidirectional != 1 || s.Canceled != 1 || s.Targets["abc"] != (ConnectTargetStats{6, 1}) {
+		t.Fatalf("unexpected CONNECT stats: %+v", s)
+	}
+	for i := range maxConnectTargets + 1 {
+		m.recordConnect(proxy.RequestFinishedEvent{ConnectTimings: new(proxy.ConnectTimings), ConnectTargetHash: strconv.Itoa(i)})
+	}
+	after := m.ConnectStats()
+	if len(s.Targets) != 1 || len(after.Targets) != maxConnectTargets+1 || after.Targets["other"].Requests != 2 {
+		t.Fatal("target snapshot changed or unbounded")
 	}
 }

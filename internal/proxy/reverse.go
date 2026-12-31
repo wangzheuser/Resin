@@ -462,10 +462,7 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			err = requestFailure(req.Context(), err)
 			proxyErr := classifyUpstreamError(err)
 			if proxyErr == nil {
-				// context.Canceled — no health recording, silently close.
-				// Treat as net-ok for request-log semantics when canceled
-				// before upstream response.
-				lifecycle.setNetOK(true)
+				lifecycle.markCanceled()
 				return
 			}
 			lifecycle.setProxyError(proxyErr)

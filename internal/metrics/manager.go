@@ -47,6 +47,8 @@ type ManagerConfig struct {
 // It owns the Collector, BucketAggregator, RealtimeRing, and MetricsRepo.
 // Background tickers drive realtime sampling and bucket flushes.
 type Manager struct {
+	connectMu      sync.Mutex
+	connect        ConnectStats
 	connectPhases  [proxy.ConnectPhaseCount]struct{ count, totalNs atomic.Uint64 }
 	tunnelOutcomes sync.Map // fixed proxy outcome names -> *atomic.Uint64
 	collector      *Collector
@@ -187,6 +189,9 @@ func (m *Manager) OnRequestFinished(ev proxy.RequestFinishedEvent) {
 	w.counts.RecordRequest(ev.PlatformID, ev.NetOK, latencyMs, ev.IsConnect)
 	w.writers.Add(-1)
 	if ev.ConnectTimings != nil {
+		if ev.ConnectTargetHash != "" {
+			m.recordConnect(ev)
+		}
 		for i, d := range ev.ConnectTimings {
 			if d.Observed {
 				m.connectPhases[i].totalNs.Add(uint64(d.Elapsed))
@@ -549,6 +554,74 @@ func (m *Manager) drainPendingTasks(maxAttempts int, retryDelay time.Duration) {
 		}
 		m.popPendingTask()
 	}
+}
+
+// ConnectStats covers finished routed HTTP CONNECTs only. A switch can fail
+// before a second dial, and a prepared tunnel can still fail while relaying.
+type ConnectStats struct {
+	Requests      uint64                        `json:"requests"`
+	FirstDials    uint64                        `json:"first_dials"`
+	FirstOK       uint64                        `json:"first_ok"`
+	Failovers     uint64                        `json:"failovers"`
+	SecondDials   uint64                        `json:"second_dials"`
+	SecondOK      uint64                        `json:"second_ok"`
+	Bidirectional uint64                        `json:"bidirectional"`
+	Canceled      uint64                        `json:"canceled"`
+	Targets       map[string]ConnectTargetStats `json:"targets,omitempty"`
+}
+
+type ConnectTargetStats struct {
+	Requests      uint64 `json:"requests"`
+	Bidirectional uint64 `json:"bidirectional"`
+}
+
+const maxConnectTargets = 128
+
+func (m *Manager) recordConnect(ev proxy.RequestFinishedEvent) {
+	m.connectMu.Lock()
+	defer m.connectMu.Unlock()
+	s := &m.connect
+	s.Requests++
+	if ev.ConnectTimings[proxy.PhaseDialFirst].Observed {
+		s.FirstDials++
+		if ev.ConnectPrepared && !ev.ConnectFailover {
+			s.FirstOK++
+		}
+	}
+	if ev.ConnectFailover {
+		s.Failovers++
+	}
+	if ev.ConnectTimings[proxy.PhaseDialSecond].Observed {
+		s.SecondDials++
+		if ev.ConnectPrepared {
+			s.SecondOK++
+		}
+	}
+	if s.Targets == nil {
+		s.Targets = make(map[string]ConnectTargetStats)
+	}
+	key := ev.ConnectTargetHash
+	if _, known := s.Targets[key]; !known && len(s.Targets) >= maxConnectTargets {
+		key = "other"
+	}
+	t := s.Targets[key]
+	t.Requests++
+	switch ev.TunnelOutcome {
+	case "bidirectional":
+		s.Bidirectional++
+		t.Bidirectional++
+	case "canceled":
+		s.Canceled++
+	}
+	s.Targets[key] = t
+}
+
+func (m *Manager) ConnectStats() ConnectStats {
+	m.connectMu.Lock()
+	defer m.connectMu.Unlock()
+	s := m.connect
+	s.Targets = maps.Clone(s.Targets)
+	return s
 }
 
 func (m *Manager) TunnelOutcomes() map[string]uint64 {

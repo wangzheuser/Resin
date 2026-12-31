@@ -60,13 +60,16 @@ type ConnectTimings [ConnectPhaseCount]PhaseTiming
 // RequestFinishedEvent is emitted when a proxy request completes.
 // Used by the metrics subsystem (Phase 8).
 type RequestFinishedEvent struct {
-	TunnelOutcome  string
-	ConnectTimings *ConnectTimings
-	PlatformID     string
-	ProxyType      ProxyType // 1=http forward, 2=reverse, 3=socks5 forward
-	IsConnect      bool
-	NetOK          bool
-	DurationNs     int64
+	TunnelOutcome     string
+	ConnectTargetHash string
+	ConnectPrepared   bool
+	ConnectFailover   bool
+	ConnectTimings    *ConnectTimings
+	PlatformID        string
+	ProxyType         ProxyType // 1=http forward, 2=reverse, 3=socks5 forward
+	IsConnect         bool
+	NetOK             bool
+	DurationNs        int64
 }
 
 // RequestLogEntry captures per-request details for the structured request log.

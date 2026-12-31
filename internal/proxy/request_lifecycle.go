@@ -138,6 +138,15 @@ func (l *requestLifecycle) addEgressBytes(n int64) {
 	}
 }
 
+func (l *requestLifecycle) markCanceled() {
+	l.setNetOK(false)
+	l.log.UpstreamStage = "client_cancel"
+	l.log.UpstreamErrKind = "canceled"
+	if l.finished.IsConnect {
+		l.finished.TunnelOutcome = "canceled"
+	}
+}
+
 func (l *requestLifecycle) setNetOK(ok bool) {
 	l.finished.NetOK = ok
 	l.log.NetOK = ok

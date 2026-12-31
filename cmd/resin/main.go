@@ -739,13 +739,14 @@ func (a *runtimeStatsAdapter) EgressIPCount() int {
 }
 
 // Count an exit at risk only if every eligible path has an expired sample.
-func (a *runtimeStatsAdapter) EgressAgeStats(platformID string) (due, expired, expiredOnly, rechecked int) {
+func (a *runtimeStatsAdapter) EgressAgeStats(platformID string) (due, expired, expiredOnly, rechecked, verified int) {
 	now := time.Now()
 	interval := 24 * time.Hour
 	if a.egressInterval != nil {
 		interval = a.egressInterval()
 	}
 	usable := make(map[netip.Addr]bool)
+	stable := make(map[netip.Addr]struct{})
 	add := func(entry *node.NodeEntry) {
 		ip := entry.GetEgressIP()
 		if !ip.IsValid() {
@@ -762,6 +763,9 @@ func (a *runtimeStatsAdapter) EgressAgeStats(platformID string) (due, expired, e
 			expired++
 		}
 		usable[ip] = usable[ip] || state != "expired"
+		if platform.VerifiedEgress(entry, ip, now) {
+			stable[ip] = struct{}{}
+		}
 	}
 	if platformID == "" {
 		healthy := a.pool.MakeHealthyAndEnabledEvaluator()
@@ -779,6 +783,7 @@ func (a *runtimeStatsAdapter) EgressAgeStats(platformID string) (due, expired, e
 			return true
 		})
 	}
+	verified = len(stable)
 	for _, ok := range usable {
 		if !ok {
 			expiredOnly++
