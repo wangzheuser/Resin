@@ -209,6 +209,9 @@ func TestByIPScanVerifiesWithoutClassificationAndResamplesMismatch(t *testing.T)
 					wantResamples = 1
 				}
 				stable := outcome == "stable"
+				if entry.EgressDrifted() != (wantResamples == 1) {
+					t.Fatal("wrong drift classification")
+				}
 				if calls.Load() != wantCalls || resamples.Load() != wantResamples || entry.EgressVerification().Stable != stable || plat.View().Contains(hash) != stable {
 					t.Fatalf("identity outcome=%s calls=%d resamples=%d stable=%v routable=%v", outcome, calls.Load(), resamples.Load(), entry.EgressVerification().Stable, plat.View().Contains(hash))
 				}

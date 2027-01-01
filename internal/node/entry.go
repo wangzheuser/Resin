@@ -261,7 +261,12 @@ func (e *NodeEntry) SetEgressIP(ip netip.Addr) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.GetEgressIP() != ip {
-		e.egressVerification.Store(nil)
+		if v := e.EgressVerification(); v.Drifted && v.Outbound == e.Outbound.Load() {
+			// Refreshing the book address alone cannot prove that a rotating exit is fixed.
+			e.egressVerification.Store(&EgressVerification{IP: ip, Outbound: v.Outbound, Drifted: true})
+		} else {
+			e.egressVerification.Store(nil)
+		}
 	}
 	e.egressIP.Store(&ip)
 }
@@ -270,6 +275,7 @@ type EgressVerification struct {
 	IP        netip.Addr
 	CheckedAt time.Time
 	Stable    bool
+	Drifted   bool
 	Outbound  *adapter.Outbound `json:"-"`
 }
 
@@ -286,13 +292,26 @@ func (e *NodeEntry) RecordEgressVerification(ip netip.Addr, checkedAt time.Time,
 
 // Bind asynchronous samples to their owner so a same-IP replacement cannot inherit them.
 func (e *NodeEntry) RecordEgressVerificationForOutbound(ip netip.Addr, checkedAt time.Time, stable bool, expectedOutbound *adapter.Outbound) bool {
+	return e.ApplyEgressVerification(EgressVerification{IP: ip, CheckedAt: checkedAt, Stable: stable, Outbound: expectedOutbound})
+}
+
+func (e *NodeEntry) EgressDrifted() bool {
+	v := e.EgressVerification()
+	return v.Drifted && v.Outbound == e.Outbound.Load()
+}
+
+func (e *NodeEntry) ApplyEgressVerification(sample EgressVerification) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.GetEgressIP() != ip || e.Outbound.Load() != expectedOutbound {
+	if e.GetEgressIP() != sample.IP || e.Outbound.Load() != sample.Outbound || (sample.Stable && sample.Drifted) {
 		return false
 	}
-	e.egressVerification.Store(&EgressVerification{IP: ip, CheckedAt: checkedAt, Stable: stable, Outbound: expectedOutbound})
-	return e.Outbound.Load() == expectedOutbound
+	previous := e.EgressVerification()
+	if !sample.Stable && previous.Outbound == sample.Outbound {
+		sample.Drifted = sample.Drifted || previous.Drifted
+	}
+	e.egressVerification.Store(&sample)
+	return e.Outbound.Load() == sample.Outbound
 }
 
 // GetEgressRegion returns the node's stored region from probe metadata,

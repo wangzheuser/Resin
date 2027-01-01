@@ -384,3 +384,24 @@ func TestNodeEntry_GetRegion_UsesStoredThenGeoIPFallback(t *testing.T) {
 		t.Fatal("geo lookup should not be called when stored region exists")
 	}
 }
+
+func TestDriftNeedsPositiveVerification(t *testing.T) {
+	e := NewNodeEntry(Hash{}, nil, time.Now(), 0)
+	ip := netip.MustParseAddr("203.0.113.1")
+	e.SetEgressIP(ip)
+	out := testutil.NewNoopOutbound()
+	e.Outbound.Store(&out)
+	if !e.ApplyEgressVerification(EgressVerification{IP: ip, CheckedAt: time.Now(), Outbound: &out, Drifted: true}) {
+		t.Fatal("not recorded")
+	}
+	ip = netip.MustParseAddr("203.0.113.2")
+	e.SetEgressIP(ip)
+	e.RecordEgressVerification(ip, time.Now(), false)
+	if !e.EgressDrifted() {
+		t.Fatal("refresh or timeout erased drift")
+	}
+	e.RecordEgressVerification(ip, time.Now(), true)
+	if e.EgressDrifted() {
+		t.Fatal("successful verification did not recover")
+	}
+}

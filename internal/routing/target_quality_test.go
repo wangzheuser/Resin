@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Resinat/Resin/internal/model"
+	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
 )
 
@@ -338,5 +339,38 @@ func TestNoReplyLastPathAndHardExclusion(t *testing.T) {
 	}
 	if _, err = r.RouteRequestExcluding(p.Name, "", "example.org", map[netip.Addr]struct{}{a.EgressIP: {}}); !errors.Is(err, ErrNoAvailableNodes) {
 		t.Fatal(err)
+	}
+}
+
+func TestDriftedLeaseAndPendingFallback(t *testing.T) {
+	r, pool, p := allocationFixture(t, platform.AllocationPolicyPreferIdleIP, 2)
+	a, err := r.RouteRequest(p.Name, "sticky", "example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := pool.GetEntry(a.NodeHash)
+	now := time.Now()
+	if egressRank(e, now) != 1 {
+		t.Fatal("stable path lost priority")
+	}
+	e.RecordEgressVerification(a.EgressIP, now, false)
+	if egressRank(e, now) != 0 || !r.IsRouteUsable(a, "example.org") {
+		t.Fatal("transient failure broke lease")
+	}
+	e.ApplyEgressVerification(node.EgressVerification{IP: a.EgressIP, CheckedAt: now, Drifted: true, Outbound: e.Outbound.Load()})
+	if egressRank(e, now) != -1 || r.IsRouteUsable(a, "example.org") {
+		t.Fatal("queued lease survived drift")
+	}
+	b, err := r.RouteRequest(p.Name, "sticky", "example.org")
+	if err != nil || b.NodeHash == a.NodeHash || b.EgressIP != a.EgressIP || b.LeaseCreated {
+		t.Fatal("same-IP replacement failed", err)
+	}
+	alt, _ := pool.GetEntry(b.NodeHash)
+	alt.ApplyEgressVerification(node.EgressVerification{IP: b.EgressIP, CheckedAt: now, Drifted: true, Outbound: alt.Outbound.Load()})
+	if _, err = r.RouteRequest(p.Name, "sticky", "example.org"); !errors.Is(err, ErrNoAvailableNodes) {
+		t.Fatal("assigned a drifted account exit")
+	}
+	if _, err = r.RouteRequest(p.Name, "", "example.org"); err != nil {
+		t.Fatal("anonymous fallback lost", err)
 	}
 }

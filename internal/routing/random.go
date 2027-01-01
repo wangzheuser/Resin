@@ -112,13 +112,36 @@ func randomRouteFiltered(
 		return h1, nil
 	}
 	var lat1, lat2 time.Duration
-	if plat.AllocationPolicy != platform.AllocationPolicyPreferIdleIP {
+	if plat.AllocationPolicy == platform.AllocationPolicyPreferIdleIP {
+		now := time.Now()
+		a, b := egressRank(e1, now), egressRank(e2, now)
+		if a != b {
+			if a > b {
+				return h1, nil
+			}
+			return h2, nil
+		}
+	} else {
 		lat1, lat2 = compareLatencies(e1, e2, targetDomain, authorities, p2cWindow)
 	}
 	if calculateScore(e1, lat1, plat, stats) < calculateScore(e2, lat2, plat, stats) {
 		return h1, nil
 	}
 	return h2, nil
+}
+
+// Rank only the sampled pair so a small verified pool does not absorb all traffic.
+func egressRank(entry *node.NodeEntry, now time.Time) int {
+	if entry == nil {
+		return -1
+	}
+	if entry.EgressDrifted() {
+		return -1
+	}
+	if platform.VerifiedEgress(entry, entry.GetEgressIP(), now) {
+		return 1
+	}
+	return 0
 }
 
 // Require two different proven exits so one success cannot pin new leases.
@@ -149,7 +172,9 @@ func (r *Router) recentIdlePair(plat *platform.Platform, stats *IPLoadStats, dom
 			continue
 		}
 		if prev := first.GetEgressIP(); prev != ip {
-			if stats.Get(prev) < stats.Get(ip) {
+			now := time.Now()
+			a, b := egressRank(first, now), egressRank(e, now)
+			if a > b || (a == b && stats.Get(prev) < stats.Get(ip)) {
 				return first.Hash, first
 			}
 			return h, e

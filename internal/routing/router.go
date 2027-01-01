@@ -232,6 +232,7 @@ func (r *Router) validEgressRoute(plat *platform.Platform, route RouteResult, do
 	entry, ok := r.pool.GetEntry(route.NodeHash)
 	return ok && entry == route.entry && route.outbound != nil && entry.Outbound.Load() == route.outbound &&
 		entry.IsHealthy() && entry.GetEgressIP() == route.EgressIP && plat.View().Contains(route.NodeHash) &&
+		(route.leaseCreatedAtNs == 0 || !entry.EgressDrifted()) &&
 		plat.AllowsEgress(entry, route.EgressIP) && !r.targetEgress.isOpenDomain(plat.ID, route.EgressIP, domain) &&
 		entry.Outbound.Load() == route.outbound && entry.GetEgressIP() == route.EgressIP
 }
@@ -286,7 +287,7 @@ func (r *Router) pick(plat *platform.Platform, state *PlatformRoutingState, targ
 	if plat.AllocationPolicy.ByIP() {
 		return r.allocateIP(plat, state.IPLoadStats, target, opts, sticky)
 	}
-	h, entry, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, target, opts)
+	h, entry, err := r.selectLiveRandomRoute(plat, state.IPLoadStats, target, opts, sticky)
 	if err != nil {
 		return RouteResult{}, err
 	}
@@ -473,7 +474,7 @@ func (r *Router) tryLeaseHit(
 	}
 	entry, ok := r.pool.GetEntry(current.NodeHash)
 	if !ok || !entry.IsHealthy() || !plat.View().Contains(current.NodeHash) || entry.GetEgressIP() != current.EgressIP ||
-		!plat.AllowsEgress(entry, current.EgressIP) {
+		entry.EgressDrifted() || !plat.AllowsEgress(entry, current.EgressIP) {
 		return Lease{}, RouteResult{}, false
 	}
 
@@ -618,11 +619,12 @@ func (r *Router) selectLiveRandomRoute(
 	stats *IPLoadStats,
 	targetDomain string,
 	opts routeOptions,
+	sticky bool,
 ) (node.Hash, *node.NodeEntry, error) {
 	var lastMissing node.Hash
 	eligible := func(entry *node.NodeEntry) bool {
 		// RecordHealth can open a circuit before the platform view is refreshed.
-		if !entry.IsHealthy() {
+		if !entry.IsHealthy() || (sticky && entry.EgressDrifted()) {
 			return false
 		}
 		ip := entry.GetEgressIP()
@@ -676,7 +678,7 @@ func chooseSameIPRotationCandidate(
 
 	visit := func(h node.Hash) bool {
 		entry, ok := pool.GetEntry(h)
-		if !ok || !entry.IsHealthy() || entry.GetEgressIP() != targetIP || !plat.AllowsEgress(entry, targetIP) {
+		if !ok || !entry.IsHealthy() || entry.GetEgressIP() != targetIP || entry.EgressDrifted() || !plat.AllowsEgress(entry, targetIP) {
 			return true
 		}
 		if fallbackHash == node.Zero {

@@ -252,10 +252,11 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 						} else if !stable {
 							result = "ip_mismatch"
 						}
-						applied := item.entry.RecordEgressVerificationForOutbound(item.ip, checkedAt, stable, outbound)
+						drifted := result == "ip_mismatch" || result == "protocol_mismatch"
+						applied := item.entry.ApplyEgressVerification(node.EgressVerification{IP: item.ip, CheckedAt: checkedAt, Stable: stable, Drifted: drifted, Outbound: outbound})
 						if !applied {
 							stable, result = false, "source_changed"
-						} else if err == nil && !stable && resample != nil {
+						} else if drifted && resample != nil {
 							resample(item.entry.Hash)
 						}
 					}

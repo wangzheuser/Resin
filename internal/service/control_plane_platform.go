@@ -783,6 +783,8 @@ func (s *ControlPlaneService) nodeEntryToSummary(h node.Hash, entry *node.NodeEn
 		switch {
 		case verification.IP != egressIP || verification.Outbound != entry.Outbound.Load():
 			ns.EgressVerification = "pending"
+		case verification.Drifted:
+			ns.EgressVerification = "drifted"
 		case !verification.Stable:
 			ns.EgressVerification = "unverified"
 		case time.Since(verification.CheckedAt) >= platform.EgressVerificationTTL:

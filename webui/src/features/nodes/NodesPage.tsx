@@ -966,7 +966,7 @@ export function NodesPage() {
                       fresh: "有效", due: "待补测", expired: "已过期", unknown: "未提供",
                     }[detailNode.egress_freshness ?? "unknown"] ?? "未提供")}</p>
                     <p>{t("出口复测")} · {t({
-                      stable: "两次采样一致", unverified: "采样失败或出口不一致",
+                      stable: "两次采样一致", unverified: "采样失败", drifted: "出口不一致，等待复验",
                       expired: "已过期", pending: "待复测",
                     }[detailNode.egress_verification ?? "pending"])}</p>
                   </div>
