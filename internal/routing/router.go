@@ -949,7 +949,11 @@ func (r *Router) RecordTargetEgressSuccess(route RouteResult, target string) {
 	if r == nil {
 		return
 	}
-	if e := route.entry; e != nil && route.outbound != nil && e.Outbound.Load() == route.outbound && e.GetEgressIP() == route.EgressIP {
+	if e := route.entry; e != nil {
+		// A late completion must not clear failures on a replacement path.
+		if current, ok := r.pool.GetEntry(route.NodeHash); !ok || current != e || route.outbound == nil || e.Outbound.Load() != route.outbound || e.GetEgressIP() != route.EgressIP || e.EgressDrifted() {
+			return
+		}
 		e.LastRouteSuccess.Store(time.Now().UnixNano())
 	}
 	r.targetEgress.recordSuccess(route.PlatformID, route.EgressIP, target, route.NodeHash)

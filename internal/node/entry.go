@@ -271,9 +271,11 @@ func (e *NodeEntry) SetEgressIP(ip netip.Addr) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.GetEgressIP() != ip {
+		e.LastRouteSuccess.Store(0)
 		if v := e.EgressVerification(); v.Drifted && v.Outbound == e.Outbound.Load() {
-			// Refreshing the book address alone cannot prove that a rotating exit is fixed.
-			e.egressVerification.Store(&EgressVerification{IP: ip, Outbound: v.Outbound, Drifted: true})
+			// A rotating exit must not reset its own retry delay by changing address.
+			v.IP = ip
+			e.egressVerification.Store(&v)
 		} else {
 			e.egressVerification.Store(nil)
 		}

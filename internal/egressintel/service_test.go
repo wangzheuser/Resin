@@ -560,3 +560,66 @@ func TestDefaultSamplesKeepRequiredBudgetAndPrioritizeUsedNodes(t *testing.T) {
 		t.Fatalf("required=%d sampled=%d resampled=%d drifted=%v", required.Load(), sampled.Load(), resampled.Load(), used.EgressDrifted())
 	}
 }
+
+func TestDefaultDriftRefreshRetainsBackoff(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{MaxLatencyTableEntries: 4, MaxConsecutiveFailures: func() int { return 3 }})
+	def := platform.NewPlatform(platform.DefaultPlatformID, platform.DefaultPlatformName, nil, nil)
+	def.AllocationPolicy = platform.AllocationPolicyPreferIdleIP
+	pool.RegisterPlatform(def)
+	h := node.Hash{1}
+	pool.AddNodeFromSub(h, nil, "sub")
+	e, _ := pool.GetEntry(h)
+	ob := testutil.NewNoopOutbound()
+	e.Outbound.Store(&ob)
+	ip := netip.MustParseAddr("8.8.8.8")
+	e.SetEgressIP(ip)
+	e.LatencyTable.Update("example.org", time.Millisecond, time.Minute)
+	pool.RecordResult(h, true)
+	pool.RebuildPlatform(def)
+	e.LastRouteSuccess.Store(time.Now().UnixNano())
+	s := &Service{}
+	var calls atomic.Int32
+	observe := func(_ context.Context, entry *node.NodeEntry, round int) (netip.Addr, error) {
+		calls.Add(1)
+		return ip.Next(), nil
+	}
+	s.scan(context.Background(), pool, observe, func(node.Hash) { e.SetEgressIP(ip.Next()) })
+	if !e.EgressDrifted() || e.GetEgressIP() != ip.Next() || calls.Load() != 1 {
+		t.Fatal("drift did not trigger a refresh")
+	}
+	s.scan(context.Background(), pool, observe, nil)
+	if calls.Load() != 1 || e.EgressVerification().Failures != 1 || e.LastRouteSuccess.Load() != 0 {
+		t.Fatal("refresh recycled recent use or bypassed drift backoff")
+	}
+	replacement := testutil.NewNoopOutbound()
+	e.Outbound.Store(&replacement)
+	e.LastRouteSuccess.Store(1)
+	s.scan(context.Background(), pool, func(ctx context.Context, entry *node.NodeEntry, round int) (netip.Addr, error) {
+		e.LastRouteSuccess.Store(2)
+		return observe(ctx, entry, round)
+	}, nil)
+	if e.LastRouteSuccess.Load() != 2 {
+		t.Fatal("verification consumed newer traffic")
+	}
+	if calls.Load() != 3 || !e.EgressVerification().Stable || e.EgressDrifted() {
+		t.Fatal("replacement must pass two fresh rounds without inheriting backoff")
+	}
+}
+
+func TestHintsStayReadableAfterRapidRestarts(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	s := &Service{hints: make(map[string]int64)}
+	for i := range 650 {
+		stamp := now.Add(-time.Duration(i) * time.Second).UnixNano()
+		if i%2 == 1 {
+			stamp = -stamp
+		}
+		s.hints[fmt.Sprintf("%064x", i)] = stamp
+	}
+	s.saveVerificationHints(dir, now)
+	got := readVerificationHints(dir)
+	if len(got) != 640 || got[fmt.Sprintf("%064x", 0)] <= 0 || got[fmt.Sprintf("%064x", 639)] >= 0 || got[fmt.Sprintf("%064x", 640)] != 0 {
+		t.Fatal("lost recent hints or retained stale records")
+	}
+}

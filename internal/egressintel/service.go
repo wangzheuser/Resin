@@ -305,8 +305,14 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 						applied := item.entry.ApplyEgressVerification(node.EgressVerification{IP: item.ip, CheckedAt: checkedAt, Stable: stable, Drifted: drifted, Outbound: outbound})
 						if !applied {
 							stable, result = false, "source_changed"
-						} else if drifted && resample != nil {
-							resample(item.entry.Hash)
+						} else {
+							// Consume only the activity we sampled, keeping newer transfers queued.
+							if item.lastUse != 0 {
+								item.entry.LastRouteSuccess.CompareAndSwap(item.lastUse, 0)
+							}
+							if drifted && resample != nil {
+								resample(item.entry.Hash)
+							}
 						}
 					}
 					digest := sha256.Sum256([]byte(item.entry.Hash.Hex()))

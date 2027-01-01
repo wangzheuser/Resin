@@ -394,3 +394,31 @@ func TestSharedExitSuccessStaysWithLastWorkingNode(t *testing.T) {
 		t.Fatal("expired preference")
 	}
 }
+
+func TestLateTransferCannotPromoteChangedRoute(t *testing.T) {
+	for _, change := range []string{"address", "outbound", "drift"} {
+		t.Run(change, func(t *testing.T) {
+			r, _, p := allocationFixture(t, platform.AllocationPolicyPreferIdleIP, 1)
+			const target = "example.org"
+			route, err := r.RouteRequest(p.Name, "sticky", target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := route.entry
+			switch change {
+			case "address":
+				e.SetEgressIP(route.EgressIP.Next())
+			case "outbound":
+				replacement := *route.outbound
+				e.Outbound.Store(&replacement)
+			case "drift":
+				e.ApplyEgressVerification(node.EgressVerification{IP: route.EgressIP, CheckedAt: time.Now(), Drifted: true, Outbound: route.outbound})
+			}
+			r.RecordTargetEgressFailure(route, target, "timeout")
+			r.RecordTargetEgressSuccess(route, target)
+			if e.LastRouteSuccess.Load() != 0 || r.targetEgress.hasSuccess(p.ID, target) || !r.targetEgress.deferredNode(p.ID, route.NodeHash, route.EgressIP, target) {
+				t.Fatal("late completion overrode current path evidence")
+			}
+		})
+	}
+}
