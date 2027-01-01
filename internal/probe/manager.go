@@ -1227,16 +1227,23 @@ func observeEgress(ctx context.Context, entry *node.NodeEntry, timeout time.Dura
 		if entry.Outbound.Load() != out {
 			return netip.Addr{}, &observationError{"source_changed", protocol + "outbound", nil}
 		}
-		var phase atomic.Int32
+		var phase atomic.Value
+		mark := func(stage string) { phase.Store(stage) }
+		mark("start")
 		requestCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-			TLSHandshakeStart: func() { phase.Store(1) },
-			GotConn:           func(httptrace.GotConnInfo) { phase.Store(2) },
+			TLSHandshakeStart: func() { mark("tls") },
+			GotConn:           func(httptrace.GotConnInfo) { mark("http") },
 		})
 		body, _, err := netutil.HTTPGetViaOutbound(requestCtx, *out, url, netutil.OutboundHTTPOptions{
-			RequireStatusOK: true, MaxResponseBytes: 8192, ForceHTTP1: forceHTTP1,
+			RequireStatusOK: true, MaxResponseBytes: 8192, ForceHTTP1: forceHTTP1, OnSetupStage: mark,
 		})
 		if err != nil {
-			stage := protocol + [...]string{"dial", "tls", "http"}[phase.Load()]
+			step := phase.Load().(string)
+			var op *net.OpError
+			if step == "dial" && errors.As(err, &op) && op.Op == "dial" && (op.Net == "tcp" || op.Net == "tcp4" || op.Net == "tcp6") {
+				step = "tcp"
+			}
+			stage := protocol + step
 			result := "fetch_error"
 			var status *netutil.HTTPStatusError
 			var networkErr net.Error

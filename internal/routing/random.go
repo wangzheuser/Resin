@@ -164,7 +164,7 @@ func (r *Router) recentIdlePair(plat *platform.Platform, stats *IPLoadStats, dom
 			continue
 		}
 		ip := e.GetEgressIP()
-		if !r.targetEgress.recentSuccess(plat.ID, domain, ip) || !eligible(e) {
+		if !r.targetEgress.recentSuccess(plat.ID, domain, ip, h) || !eligible(e) {
 			continue
 		}
 		if first == nil {

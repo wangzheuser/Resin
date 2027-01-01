@@ -253,7 +253,7 @@ func (r *Router) allocate(plat *platform.Platform, state *PlatformRoutingState, 
 	// Retry within the same policy, keeping verification and hard exclusions intact.
 	if len(opts.excluded) > 0 && r.targetEgress.hasSuccess(plat.ID, target) {
 		opts.skip = func(h node.Hash, ip netip.Addr) bool {
-			return !r.targetEgress.recentSuccess(plat.ID, target, ip) || r.targetEgress.deferredNode(plat.ID, h, ip, target)
+			return !r.targetEgress.recentSuccess(plat.ID, target, ip, h) || r.targetEgress.deferredNode(plat.ID, h, ip, target)
 		}
 		result, err := r.pick(plat, state, target, opts, sticky)
 		if !errors.Is(err, ErrNoAvailableNodes) {
@@ -949,7 +949,7 @@ func (r *Router) RecordTargetEgressSuccess(route RouteResult, target string) {
 	if r == nil {
 		return
 	}
-	r.targetEgress.recordSuccess(route.PlatformID, route.EgressIP, target)
+	r.targetEgress.recordSuccess(route.PlatformID, route.EgressIP, target, route.NodeHash)
 }
 
 // RecordRouteFailover records a CONNECT pre-commit retry outcome.

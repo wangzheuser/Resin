@@ -72,7 +72,6 @@ func (s *Service) Start(pool *topology.GlobalNodePool, observe func(context.Cont
 		var updates sync.WaitGroup
 		if s.Public != nil {
 			s.hints = readVerificationHints(s.Public.dir)
-			defer saveVerificationHints(s.Public.dir, pool)
 			updates.Go(func() { s.Public.run(ctx) })
 		}
 		defer updates.Wait()
@@ -203,6 +202,9 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 				if checked := s.hints[hintKey(entry.Hash, ip)]; checked <= now.UnixNano() && checked > now.Add(-platform.EgressVerificationTTL).UnixNano() {
 					sample = checked
 					hinted = true
+				} else if checked < 0 && -checked > now.Add(-platform.EgressVerificationTTL).UnixNano() && -checked <= now.UnixNano() && sample <= -checked {
+					sample = 0
+					dueAt = time.Unix(0, -checked)
 				}
 			}
 			candidates = append(candidates, candidate{entry, ip, dueAt, sample, previous.Stable, hinted})
@@ -261,6 +263,7 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 						return
 					}
 					outbound := item.entry.Outbound.Load()
+					started := time.Now()
 					round := 1
 					observed, err := observe(ctx, item.entry, round)
 					if err == nil && ctx.Err() == nil && observed.Unmap() == item.ip && item.entry.GetEgressIP() == item.ip && item.entry.Outbound.Load() == outbound {
@@ -291,11 +294,28 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 						}
 					}
 					digest := sha256.Sum256([]byte(item.entry.Hash.Hex()))
-					log.Printf("[egress_verify] node=%x stable=%t result=%s round=%d stage=%s checked=%s", digest[:6], stable, result, round, stage, checkedAt.UTC().Format(time.RFC3339Nano))
+					log.Printf("[egress_verify] node=%x stable=%t result=%s round=%d stage=%s checked=%s elapsed_ms=%d", digest[:6], stable, result, round, stage, checkedAt.UTC().Format(time.RFC3339Nano), checkedAt.Sub(started).Milliseconds())
 				}
 			})
 		}
 		workers.Wait()
+		if s.Public != nil && s.Public.dir != "" {
+			if s.hints == nil {
+				s.hints = make(map[string]int64)
+			}
+			for _, item := range candidates {
+				v := item.entry.EgressVerification()
+				if v.CheckedAt.Before(now) || v.IP != item.ip || v.Outbound != item.entry.Outbound.Load() {
+					continue
+				}
+				stamp := v.CheckedAt.UnixNano()
+				if !v.Stable {
+					stamp = -stamp
+				}
+				s.hints[hintKey(item.entry.Hash, item.ip)] = stamp
+			}
+			s.saveVerificationHints(s.Public.dir, time.Now())
+		}
 	}
 	for _, plat := range verificationPlatforms {
 		pool.RebuildPlatform(plat)

@@ -452,9 +452,15 @@ func TestColdHintIsOnlyPriority(t *testing.T) {
 	warm := add(18, 2*time.Hour)
 	warm.RecordEgressVerification(warm.GetEgressIP(), now.Add(-15*time.Minute), true)
 	dir := t.TempDir()
-	saveVerificationHints(dir, pool)
+	failed := add(19, 0)
+	cold := &Service{hints: map[string]int64{
+		hintKey(warm.Hash, warm.GetEgressIP()):       warm.EgressVerification().CheckedAt.UnixNano(),
+		hintKey(failed.Hash, failed.GetEgressIP()):   -now.UnixNano(),
+		hintKey(node.Hash{20}, failed.GetEgressIP()): now.Add(-2 * time.Hour).UnixNano(),
+	}}
+	cold.saveVerificationHints(dir, now)
 	s := &Service{hints: readVerificationHints(dir)}
-	if len(s.hints) != 1 {
+	if len(s.hints) != 2 {
 		t.Fatal("missing hint")
 	}
 	out := testutil.NewNoopOutbound()
@@ -465,6 +471,9 @@ func TestColdHintIsOnlyPriority(t *testing.T) {
 	}
 	var calls atomic.Int32
 	s.scan(context.Background(), pool, func(_ context.Context, e *node.NodeEntry, _ int) (netip.Addr, error) {
+		if e == failed {
+			t.Error("repeated a cold failure before fresh alternatives")
+		}
 		if e == warm {
 			calls.Add(1)
 			if p.View().Contains(warm.Hash) {

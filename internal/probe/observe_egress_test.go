@@ -66,8 +66,8 @@ func TestObservationFailureStages(t *testing.T) {
 	for _, tc := range []struct{ result, stage string }{
 		{"parse_error", "http1_parse"},
 		{"http_status", "alpn_http_403"},
-		{"timeout", "http1_dial"},
-		{"canceled", "http1_dial"},
+		{"timeout", "http1_start"},
+		{"canceled", "http1_start"},
 		{"fetch_error", "http1_tls"},
 	} {
 		t.Run(tc.result, func(t *testing.T) {
@@ -135,5 +135,20 @@ func TestObserveEgressRoundHosts(t *testing.T) {
 		default:
 			t.Fatal("missing dial")
 		}
+	}
+}
+
+func TestObservationTCPFailure(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := adapter.Outbound(&identityTestOutbound{address: listener.Addr().String()})
+	listener.Close()
+	entry := node.NewNodeEntry(node.Hash{1}, nil, time.Now(), 1)
+	entry.Outbound.Store(&wrapped)
+	_, err = observeEgress(context.Background(), entry, 3*time.Second, "http://example.org")
+	if _, stage := ObservationFailure(err); stage != "http1_tcp" {
+		t.Fatalf("expected TCP error, got %s", stage)
 	}
 }

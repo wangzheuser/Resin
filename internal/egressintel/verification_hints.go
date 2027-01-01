@@ -13,7 +13,6 @@ import (
 
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
-	"github.com/Resinat/Resin/internal/topology"
 )
 
 const hintsFile = "verification-hints.json"
@@ -37,21 +36,33 @@ func readVerificationHints(dir string) map[string]int64 {
 	return hints
 }
 
-// On a clean stop, save only recent successes. A missing cache costs a cold scan.
-func saveVerificationHints(dir string, pool *topology.GlobalNodePool) {
-	now := time.Now()
-	hints := make(map[string]int64)
-	pool.Range(func(h node.Hash, e *node.NodeEntry) bool {
-		ip := e.GetEgressIP()
-		if e.IsHealthy() && platform.VerifiedEgress(e, ip, now) {
-			hints[hintKey(h, ip)] = e.EgressVerification().CheckedAt.UnixNano()
+// Positive timestamps prioritize a fresh verification. Negative ones demote
+// recently failed pairs across restarts. Neither grants access to a route.
+func (s *Service) saveVerificationHints(dir string, now time.Time) {
+	cutoff := now.Add(-platform.EgressVerificationTTL).UnixNano()
+	for key, stamp := range s.hints {
+		if stamp < 0 {
+			stamp = -stamp
 		}
-		return len(hints) < verificationBatch*int(platform.EgressVerificationTTL/scanInterval)
-	})
-	if len(hints) == 0 {
-		return
+		if len(key) != sha256.Size*2 || stamp <= cutoff || stamp > now.UnixNano() {
+			delete(s.hints, key)
+		}
 	}
-	if err := writeHints(dir, hints); err != nil {
+	// Keep the JSON within the 64 KiB reader budget even after rapid restarts.
+	for len(s.hints) > 640 {
+		var oldest string
+		var minStamp int64
+		for key, stamp := range s.hints {
+			if stamp < 0 {
+				stamp = -stamp
+			}
+			if oldest == "" || stamp < minStamp {
+				oldest, minStamp = key, stamp
+			}
+		}
+		delete(s.hints, oldest)
+	}
+	if err := writeHints(dir, s.hints); err != nil {
 		log.Print("egress verification: could not save cold start hints")
 	}
 }

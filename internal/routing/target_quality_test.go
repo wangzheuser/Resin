@@ -38,7 +38,7 @@ func TestTargetQualityRouting(t *testing.T) {
 			if r.RecordTargetEgressFailure(good, target, "timeout") {
 				t.Fatal("opened on first failure")
 			}
-			if r.targetEgress.recentSuccess(p.ID, "example.org", c) {
+			if r.targetEgress.recentSuccess(p.ID, "example.org", c, node.Zero) {
 				t.Fatal("failure retained stale success")
 			}
 			choose(b)
@@ -88,11 +88,11 @@ func TestTargetQualityFallbackAndScope(t *testing.T) {
 		t.Fatal("failure did not decay")
 	}
 	r.RecordTargetEgressSuccess(first, "example.org")
-	if !tr.recentSuccess(plat.ID, "example.org", first.EgressIP) || tr.hasSuccess("other", "example.org") || tr.hasSuccess(plat.ID, "elsewhere.org") {
+	if !tr.recentSuccess(plat.ID, "example.org", first.EgressIP, first.NodeHash) || tr.hasSuccess("other", "example.org") || tr.hasSuccess(plat.ID, "elsewhere.org") {
 		t.Fatal("success crossed scope")
 	}
 	for _, kind := range []string{"local_resource_exhausted", "canceled"} {
-		if r.RecordTargetEgressFailure(first, "example.org", kind) || !tr.recentSuccess(plat.ID, "example.org", first.EgressIP) {
+		if r.RecordTargetEgressFailure(first, "example.org", kind) || !tr.recentSuccess(plat.ID, "example.org", first.EgressIP, first.NodeHash) {
 			t.Fatal("neutral outcome changed preference")
 		}
 	}
@@ -103,7 +103,7 @@ func TestTargetQualityFallbackAndScope(t *testing.T) {
 		t.Fatal("preferred unverified exit or failed to fall back")
 	}
 	now = now.Add(targetEgressOpenDuration)
-	if tr.recentSuccess(plat.ID, "example.org", first.EgressIP) {
+	if tr.recentSuccess(plat.ID, "example.org", first.EgressIP, first.NodeHash) {
 		t.Fatal("success did not decay")
 	}
 }
@@ -119,14 +119,14 @@ func TestTargetQualityCapacity(t *testing.T) {
 	if tr.entryCount() != 1 || !tr.isOpenDomain("p", ip, "bad.example") {
 		t.Fatal("soft failure displaced an open circuit")
 	}
-	tr.recordSuccess("p", ip, "first.example")
-	tr.recordSuccess("p", ip, "second.example")
+	tr.recordSuccess("p", ip, "first.example", node.Zero)
+	tr.recordSuccess("p", ip, "second.example", node.Zero)
 	if !tr.isOpenDomain("p", ip, "bad.example") || tr.successCount != 1 || tr.hasSuccess("p", "second.example") {
 		t.Fatal("success evicted hard circuit or exceeded capacity")
 	}
 	now = now.Add(targetEgressOpenDuration)
-	tr.recordSuccess("p", ip, "second.example")
-	if tr.successCount != 1 || !tr.recentSuccess("p", "second.example", ip) || len(tr.successes) != 1 {
+	tr.recordSuccess("p", ip, "second.example", node.Zero)
+	if tr.successCount != 1 || !tr.recentSuccess("p", "second.example", ip, node.Zero) || len(tr.successes) != 1 {
 		t.Fatal("expired sample blocked new success")
 	}
 }
@@ -372,5 +372,22 @@ func TestDriftedLeaseAndPendingFallback(t *testing.T) {
 	}
 	if _, err = r.RouteRequest(p.Name, "", "example.org"); err != nil {
 		t.Fatal("anonymous fallback lost", err)
+	}
+}
+
+func TestSharedExitSuccessStaysWithLastWorkingNode(t *testing.T) {
+	now := time.Now()
+	tr := newTargetEgressCircuitTracker(func() time.Time { return now }, 1)
+	ip := netip.MustParseAddr("192.0.2.1")
+	a, b := node.Hash{1}, node.Hash{2}
+	for _, h := range []node.Hash{a, b} {
+		tr.recordSuccess("p", ip, "example.org", h)
+		if !tr.recentSuccess("p", "example.org", ip, h) || tr.recentSuccess("p", "example.org", ip, node.Hash{3 - h[0]}) || tr.recentSuccess("p", "example.org", ip.Next(), h) || tr.successCount != 1 {
+			t.Fatal("incorrect node or exit preference")
+		}
+	}
+	now = now.Add(targetEgressOpenDuration)
+	if tr.recentSuccess("p", "example.org", ip, b) {
+		t.Fatal("expired preference")
 	}
 }

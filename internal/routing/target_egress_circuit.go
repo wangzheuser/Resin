@@ -125,10 +125,16 @@ func (t *targetEgressCircuitTracker) hasSuccess(platform, domain string) bool {
 }
 
 // Look up just the candidates under consideration, even on a large shared target.
-func (t *targetEgressCircuitTracker) recentSuccess(platform, domain string, ip netip.Addr) bool {
+func (t *targetEgressCircuitTracker) recentSuccess(platform, domain string, ip netip.Addr, hash node.Hash) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.now().Before(t.successes[targetScope{platform, domain}][ip])
+	hit := t.successes[targetScope{platform, domain}][ip]
+	return (hit.hash == node.Zero || hit.hash == hash) && t.now().Before(hit.until)
+}
+
+type targetSuccess struct {
+	hash  node.Hash
+	until time.Time
 }
 
 type targetScope struct {
@@ -136,7 +142,7 @@ type targetScope struct {
 }
 
 type targetEgressCircuitTracker struct {
-	successes                                       map[targetScope]map[netip.Addr]time.Time
+	successes                                       map[targetScope]map[netip.Addr]targetSuccess
 	successCount                                    int
 	nextSuccessPrune                                time.Time
 	noReply                                         map[noReplyKey]noReplyState
@@ -171,7 +177,7 @@ func newTargetEgressCircuitTracker(now func() time.Time, maxEntries int) *target
 	}
 	return &targetEgressCircuitTracker{
 		now:          now,
-		successes:    make(map[targetScope]map[netip.Addr]time.Time),
+		successes:    make(map[targetScope]map[netip.Addr]targetSuccess),
 		maxEntries:   maxEntries,
 		handshakes:   make(map[handshakeKey]time.Time),
 		entries:      make(map[targetEgressCircuitKey]targetEgressCircuitState),
@@ -310,7 +316,7 @@ func (t *targetEgressCircuitTracker) recordFailure(platformID string, egressIP n
 }
 
 // recordSuccess clears target-specific failures after a complete network transfer.
-func (t *targetEgressCircuitTracker) recordSuccess(platformID string, egressIP netip.Addr, target string) {
+func (t *targetEgressCircuitTracker) recordSuccess(platformID string, egressIP netip.Addr, target string, hash node.Hash) {
 	if t == nil || platformID == "" || !egressIP.IsValid() {
 		return
 	}
@@ -331,8 +337,8 @@ func (t *targetEgressCircuitTracker) recordSuccess(platformID string, egressIP n
 	if !now.Before(t.nextSuccessPrune) {
 		t.nextSuccessPrune = now.Add(time.Minute)
 		for scope, m := range t.successes {
-			for ip, until := range m {
-				if !now.Before(until) {
+			for ip, hit := range m {
+				if !now.Before(hit.until) {
 					delete(m, ip)
 					t.successCount--
 				}
@@ -347,13 +353,13 @@ func (t *targetEgressCircuitTracker) recordSuccess(platformID string, egressIP n
 	_, known := m[egressIP]
 	if known || t.successCount < t.maxEntries {
 		if m == nil {
-			m = make(map[netip.Addr]time.Time)
+			m = make(map[netip.Addr]targetSuccess)
 			t.successes[scope] = m
 		}
 		if !known {
 			t.successCount++
 		}
-		m[egressIP] = now.Add(targetEgressOpenDuration)
+		m[egressIP] = targetSuccess{hash, now.Add(targetEgressOpenDuration)}
 	}
 	if existed {
 		t.circuitResets++

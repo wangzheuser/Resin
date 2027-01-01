@@ -83,6 +83,8 @@ type OutboundHTTPOptions struct {
 	// lifecycle for metrics. Set by probe callers to count outbound connections;
 	// left nil for download callers (GeoIP, subscription) to exclude from stats.
 	OnConnLifecycle func(op ConnLifecycleOp)
+	// OnSetupStage may run on a late dial goroutine after request cancellation.
+	OnSetupStage func(string)
 }
 
 // HTTPGetViaTransport executes an HTTP GET with a caller-owned transport.
@@ -116,9 +118,18 @@ func HTTPGetViaOutbound(
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dialCtx, cancel := ApplyDialDeadline(ctx)
 			defer cancel()
+			if opts.OnSetupStage != nil {
+				opts.OnSetupStage("gate")
+			}
 			conn, err := DialWithSetup(dialCtx, func(lifetime context.Context) (net.Conn, error) {
+				if opts.OnSetupStage != nil {
+					opts.OnSetupStage("dial")
+				}
 				conn, err := outbound.DialContext(lifetime, network, M.ParseSocksaddr(addr))
 				if err == nil {
+					if opts.OnSetupStage != nil {
+						opts.OnSetupStage("handshake")
+					}
 					err = CompleteEarlyHandshake(lifetime, conn)
 				}
 				return conn, err

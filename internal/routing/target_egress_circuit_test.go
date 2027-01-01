@@ -11,6 +11,7 @@ import (
 
 	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/netutil"
+	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
 )
 
@@ -33,11 +34,11 @@ func TestTargetEgressCircuitTracksDomainAndExpires(t *testing.T) {
 		t.Fatal("another target domain must remain available")
 	}
 
-	tracker.recordSuccess("plat", ip, "api.example.com:443")
+	tracker.recordSuccess("plat", ip, "api.example.com:443", node.Zero)
 	if !tracker.isOpenDomain("plat", ip, netutil.ExtractDomain("llm.atxp.ai:443")) {
 		t.Fatal("success for another domain must not reset ATXP")
 	}
-	tracker.recordSuccess("plat", ip, "llm.atxp.ai:443")
+	tracker.recordSuccess("plat", ip, "llm.atxp.ai:443", node.Zero)
 	if !tracker.isOpenDomain("plat", ip, netutil.ExtractDomain("llm.atxp.ai:443")) {
 		t.Fatal("in-flight success reset an active circuit")
 	}
@@ -157,7 +158,7 @@ func TestTargetEgressCircuitLogDoesNotExposeRawIP(t *testing.T) {
 	}
 	for range 63 {
 		now = now.Add(targetEgressOpenDuration + time.Second)
-		tracker.recordSuccess("plat", ip, "llm.atxp.ai")
+		tracker.recordSuccess("plat", ip, "llm.atxp.ai", node.Zero)
 		tracker.recordFailure("plat", ip, "llm.atxp.ai", "timeout")
 		tracker.recordFailure("plat", ip, "llm.atxp.ai", "timeout")
 	}
@@ -240,7 +241,7 @@ func TestCircuitInflightFeedbackDoesNotMoveDeadline(t *testing.T) {
 	if fail() || fail() {
 		t.Fatal("duplicate open")
 	}
-	tr.recordSuccess("p", ip, "example.org")
+	tr.recordSuccess("p", ip, "example.org", node.Zero)
 	if !tr.isOpenDomain("p", ip, "example.org") {
 		t.Fatal("early reset")
 	}
@@ -315,12 +316,12 @@ func TestTargetEgressExpiryFeedbackOrdering(t *testing.T) {
 				if fail() {
 					t.Fatal("inflight failure reopened circuit")
 				}
-				tr.recordSuccess("p", ip, "example.org")
+				tr.recordSuccess("p", ip, "example.org", node.Zero)
 				if tr.entries[key].openUntil != openedUntil {
 					t.Fatal("inflight feedback changed cooldown")
 				}
 				now = openedUntil
-				tr.recordSuccess("p", ip, "example.org")
+				tr.recordSuccess("p", ip, "example.org", node.Zero)
 				if _, ok := tr.entries[key]; ok {
 					t.Fatal("success at expiry did not clear history")
 				}
