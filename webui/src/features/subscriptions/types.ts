@@ -17,6 +17,10 @@ export type Subscription = {
   update_interval: string;
   node_count: number;
   healthy_node_count: number;
+  healthy_egress_count: number;
+  slow_recovery_count: number;
+  recovery_attempts: number;
+  recovery_successes: number;
   pending_node_count: number;
   failed_node_count: number;
   build_failed_node_count: number;

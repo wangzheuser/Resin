@@ -1287,6 +1287,7 @@ func (m *ProbeManager) performEgressProbeForEntry(ctx context.Context, entry *no
 	if !ok || current != entry || outbound == nil {
 		return netip.Addr{}, egressProbeFetchError, fmt.Errorf("node changed before probe")
 	}
+	recovery := entry.IsCircuitOpen() && entry.LastEgressUpdateAttempt.Load() > 0
 	body, latency, err := m.fetch(ctx, entry, egressTraceURL)
 	if err != nil && netutil.IsLocalResourceExhausted(err) {
 		return netip.Addr{}, egressProbeLocalResource, err
@@ -1298,6 +1299,9 @@ func (m *ProbeManager) performEgressProbeForEntry(ctx context.Context, entry *no
 	current, ok = m.pool.GetEntry(entry.Hash)
 	if !ok || current != entry || entry.Outbound.Load() != outbound {
 		return netip.Addr{}, egressProbeFetchError, fmt.Errorf("node changed during probe")
+	}
+	if recovery {
+		entry.RecoveryAttempts.Add(1)
 	}
 	if err != nil {
 		m.pool.RecordResultForEntry(entry, outbound, false)
@@ -1325,6 +1329,9 @@ func (m *ProbeManager) performEgressProbeForEntry(ctx context.Context, entry *no
 	current, ok = m.pool.GetEntry(entry.Hash)
 	if !ok || current != entry || entry.Outbound.Load() != outbound {
 		return netip.Addr{}, egressProbeFetchError, fmt.Errorf("node changed during probe")
+	}
+	if recovery {
+		entry.RecoverySuccesses.Add(1)
 	}
 	return ip, egressProbeNoError, nil
 }

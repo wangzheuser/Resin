@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -31,9 +32,14 @@ func TestSubscriptionHealthBreakdown(t *testing.T) {
 		switch kind {
 		case "healthy":
 			entry.CircuitOpenSince.Store(0)
+			entry.SetEgressIP(netip.MustParseAddr("203.0.113.9"))
+			entry.RecoveryAttempts.Store(2)
+			entry.RecoverySuccesses.Store(1)
 			entry.LastEgressUpdateAttempt.Store(time.Now().UnixNano())
 		case "failed":
 			entry.FailureCount.Store(2)
+			entry.CircuitOpenSince.Store(time.Now().Add(-72 * time.Hour).UnixNano())
+			entry.RecoveryAttempts.Store(3)
 			entry.LastEgressUpdateAttempt.Store(time.Now().Add(-25 * time.Hour).UnixNano())
 		case "build_failed":
 			entry.SetLastError("outbound build: invalid fingerprint")
@@ -57,11 +63,11 @@ func TestSubscriptionHealthBreakdown(t *testing.T) {
 		return got
 	}
 	got := assertCounts(map[string]int{"node_count": 6, "healthy_node_count": 1, "pending_node_count": 3,
-		"build_failed_node_count": 1, "failed_node_count": 1, "disabled_node_count": 0, "stale_node_count": 1})
+		"build_failed_node_count": 1, "failed_node_count": 1, "disabled_node_count": 0, "stale_node_count": 1, "slow_recovery_count": 1, "healthy_egress_count": 1, "recovery_attempts": 5, "recovery_successes": 1})
 	if stamp, ok := got["last_probe_at"].(string); !ok || stamp == "" {
 		t.Error("last_probe_at missing")
 	}
 	sub.SetEnabled(false)
 	assertCounts(map[string]int{"node_count": 6, "healthy_node_count": 0, "pending_node_count": 0,
-		"build_failed_node_count": 0, "failed_node_count": 0, "disabled_node_count": 6})
+		"build_failed_node_count": 0, "failed_node_count": 0, "disabled_node_count": 6, "healthy_egress_count": 0, "slow_recovery_count": 0})
 }

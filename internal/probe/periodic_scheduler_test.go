@@ -256,3 +256,31 @@ func TestPeriodicProbeLocalResourceRetryUsesShortDelay(t *testing.T) {
 		t.Fatalf("local resource latency probe was not scheduled for retry: %+v", state.latency)
 	}
 }
+
+func TestPeriodicColdCircuitRecovery(t *testing.T) {
+	pool, hashes := fairnessPool(t, 4)
+	now := time.Now()
+	for i, h := range hashes {
+		e, _ := pool.GetEntry(h)
+		e.CircuitOpenSince.Store(now.Add(-48 * time.Hour).UnixNano())
+		e.LastEgressUpdateAttempt.Store(now.Add(-time.Hour).UnixNano())
+		switch i {
+		case 1:
+			e.LastEgressUpdate.Store(now.Add(-72 * time.Hour).UnixNano())
+		case 2:
+			e.CircuitOpenSince.Store(now.Add(-2 * time.Hour).UnixNano())
+		case 3:
+			e.LastEgressUpdateAttempt.Store(0)
+		}
+	}
+	s := newPeriodicProbeScheduler()
+	s.prepareLocked(pool, now, periodicProbeConfig{egressInterval: time.Hour})
+	s.promoteDueLocked(now)
+	if n := s.egressReady[1].Len() + s.firstRecoveryReady.Len(); n != 3 {
+		t.Fatalf("got %d due, want 3", n)
+	}
+	s.promoteDueLocked(now.Add(23 * time.Hour))
+	if n := s.egressReady[1].Len() + s.firstRecoveryReady.Len(); n != 4 {
+		t.Fatalf("cold recovery starved: %d", n)
+	}
+}

@@ -21,6 +21,7 @@ import { useI18n } from "../../i18n";
 import { formatApiErrorMessage } from "../../lib/error-message";
 import { formatDateTime, formatGoDuration, formatRelativeTime } from "../../lib/time";
 import { listPlatforms } from "../platforms/api";
+import { healthPercent } from "./health";
 import type { Platform } from "../platforms/types";
 import {
   cleanupSubscriptionCircuitOpenNodes,
@@ -732,6 +733,15 @@ export function SubscriptionPage() {
           const s = info.row.original;
           return <div className="subscription-health-cell">
             <strong>{t("健康 {{healthy}} / 总数 {{total}}", { healthy: s.healthy_node_count, total: s.node_count })}</strong>
+            {s.enabled ? <span>{t("健康率 {{rate}} · 独立健康出口 {{count}}", {
+              rate: healthPercent(s.healthy_node_count, s.node_count), count: s.healthy_egress_count,
+            })}</span> : null}
+            {s.enabled ? <span title={t("仅统计本次启动后当前节点的熔断复探，共享节点计入各自订阅")}>
+              {t("复探恢复 {{ok}}/{{total}}（{{rate}}）· 低频复探 {{slow}}", {
+                ok: s.recovery_successes, total: s.recovery_attempts,
+                rate: healthPercent(s.recovery_successes, s.recovery_attempts), slow: s.slow_recovery_count,
+              })}
+            </span> : null}
             <span>{t("待测 {{pending}} · 失败 {{failed}} · 构建失败 {{build}}", {
               pending: s.pending_node_count, failed: s.failed_node_count, build: s.build_failed_node_count,
             })}</span>

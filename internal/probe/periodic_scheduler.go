@@ -281,7 +281,11 @@ func (s *periodicProbeScheduler) updateNodeLocked(state *periodicNodeSchedule, n
 	state.egress.recoveryCredit = 0
 	if circuitOpen {
 		egressGroup = 1
-		deadline = egressDeadline(lastEgress, circuitRecoveryInterval)
+		interval := circuitRecoveryInterval
+		if entry.SlowRecovery() {
+			interval = 24 * time.Hour
+		}
+		deadline = egressDeadline(lastEgress, interval)
 		// Bound the head start: stale nodes still overtake recently working peers.
 		if lastEgress > 0 && lastSuccess > 0 && now.Sub(time.Unix(0, lastSuccess)) < 24*time.Hour {
 			state.egress.recoveryCredit = int64(time.Hour)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -40,6 +41,10 @@ type SubscriptionResponse struct {
 	UpdateInterval          string                    `json:"update_interval"`
 	NodeCount               int                       `json:"node_count"`
 	HealthyNodeCount        int                       `json:"healthy_node_count"`
+	HealthyEgressCount      int                       `json:"healthy_egress_count"`
+	SlowRecoveryCount       int                       `json:"slow_recovery_count"`
+	RecoveryAttempts        uint64                    `json:"recovery_attempts"`
+	RecoverySuccesses       uint64                    `json:"recovery_successes"`
 	PendingNodeCount        int                       `json:"pending_node_count"`
 	FailedNodeCount         int                       `json:"failed_node_count"`
 	BuildFailedNodeCount    int                       `json:"build_failed_node_count"`
@@ -59,6 +64,9 @@ type SubscriptionResponse struct {
 func (s *ControlPlaneService) subToResponse(sub *subscription.Subscription) SubscriptionResponse {
 	nodeCount := 0
 	healthyNodeCount := 0
+	exits := make(map[netip.Addr]struct{})
+	var slow int
+	var attempts, successes uint64
 	pending, failed, buildFailed, disabled, stale := 0, 0, 0, 0, 0
 	var lastProbe int64
 	staleBefore := time.Now().Add(-24 * time.Hour).UnixNano()
@@ -77,6 +85,8 @@ func (s *ControlPlaneService) subToResponse(sub *subscription.Subscription) Subs
 				entry, _ = s.Pool.GetEntry(h)
 			}
 			if entry != nil {
+				successes += entry.RecoverySuccesses.Load()
+				attempts += entry.RecoveryAttempts.Load()
 				attempt := entry.LastEgressUpdateAttempt.Load()
 				lastProbe = max(lastProbe, attempt)
 				if attempt > 0 && attempt < staleBefore {
@@ -95,10 +105,16 @@ func (s *ControlPlaneService) subToResponse(sub *subscription.Subscription) Subs
 				pending++
 			case isHealthyAndEnabled != nil && isHealthyAndEnabled(entry):
 				healthyNodeCount++
+				if ip := entry.GetEgressIP(); ip.IsValid() {
+					exits[ip] = struct{}{}
+				}
 			case entry.LastEgressUpdateAttempt.Load() == 0 && entry.FailureCount.Load() == 0:
 				pending++
 			default:
 				failed++
+				if entry.SlowRecovery() {
+					slow++
+				}
 			}
 			return true
 		})
@@ -114,6 +130,10 @@ func (s *ControlPlaneService) subToResponse(sub *subscription.Subscription) Subs
 		UpdateInterval:          time.Duration(sub.UpdateIntervalNs()).String(),
 		NodeCount:               nodeCount,
 		HealthyNodeCount:        healthyNodeCount,
+		HealthyEgressCount:      len(exits),
+		SlowRecoveryCount:       slow,
+		RecoveryAttempts:        attempts,
+		RecoverySuccesses:       successes,
 		PendingNodeCount:        pending,
 		FailedNodeCount:         failed,
 		BuildFailedNodeCount:    buildFailed,

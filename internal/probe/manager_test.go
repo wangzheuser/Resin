@@ -1461,3 +1461,30 @@ func TestParseCloudflareTrace_NoIP(t *testing.T) {
 		t.Fatal("expected error when ip field is missing")
 	}
 }
+
+func TestRecoveryProbeCounters(t *testing.T) {
+	pool, hs := fairnessPool(t, 1)
+	e, _ := pool.GetEntry(hs[0])
+	e.CircuitOpenSince.Store(time.Now().Add(-72 * time.Hour).UnixNano())
+	e.LastEgressUpdateAttempt.Store(time.Now().Add(-time.Hour).UnixNano())
+	m := NewProbeManager(ProbeConfig{Pool: pool})
+	ctx, cancel := context.WithCancel(context.Background())
+	m.fetcher = func(node.Hash, string) ([]byte, time.Duration, error) { cancel(); return nil, 0, context.Canceled }
+	if _, _, err := m.performEgressProbeForEntry(ctx, e); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if e.RecoveryAttempts.Load() != 0 {
+		t.Fatal("counted caller cancellation")
+	}
+	m.fetcher = func(node.Hash, string) ([]byte, time.Duration, error) { return []byte("bad trace"), 0, nil }
+	m.probeEgress(e.Hash, e)
+	if !e.SlowRecovery() || e.RecoveryAttempts.Load() != 1 || e.RecoverySuccesses.Load() != 0 {
+		t.Fatal("invalid trace counted as recovery")
+	}
+	m.fetcher = func(node.Hash, string) ([]byte, time.Duration, error) { return []byte("ip=8.8.8.8\nloc=US\n"), 0, nil }
+	m.probeEgress(e.Hash, e)
+	m.probeEgress(e.Hash, e)
+	if e.IsCircuitOpen() || e.SlowRecovery() || e.RecoveryAttempts.Load() != 2 || e.RecoverySuccesses.Load() != 1 {
+		t.Fatal("manual recovery or regular refresh miscounted")
+	}
+}

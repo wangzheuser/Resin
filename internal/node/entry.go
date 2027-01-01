@@ -32,13 +32,16 @@ type NodeEntry struct {
 	LastError       string
 
 	// Atomic dynamic fields for concurrent hot-path reads.
-	FailureCount             atomic.Int32
-	CircuitOpenSince         atomic.Int64               // unix-nano; 0 = not open
-	egressIP                 atomic.Pointer[netip.Addr] // nil before first store
-	egressVerification       atomic.Pointer[EgressVerification]
-	egressRegion             atomic.Pointer[string] // lowercase country code from probe trace; nil when unknown
-	LastEgressRecheckSuccess atomic.Int64           // Process-local time of the last successful overdue recheck.
-	LastEgressUpdate         atomic.Int64           // unix-nano of last successful egress-IP sample
+	FailureCount       atomic.Int32
+	CircuitOpenSince   atomic.Int64               // unix-nano; 0 = not open
+	egressIP           atomic.Pointer[netip.Addr] // nil before first store
+	egressVerification atomic.Pointer[EgressVerification]
+	egressRegion       atomic.Pointer[string] // lowercase country code from probe trace; nil when unknown
+	// Recovery counters belong to this process and node, including shared subscriptions.
+	RecoveryAttempts         atomic.Uint64
+	RecoverySuccesses        atomic.Uint64
+	LastEgressRecheckSuccess atomic.Int64 // Process-local time of the last successful overdue recheck.
+	LastEgressUpdate         atomic.Int64 // unix-nano of last successful egress-IP sample
 	// Probe-attempt timestamps (unix-nano). These are updated regardless of
 	// probe success/failure, and are used by probe schedulers.
 	LastLatencyProbeAttempt          atomic.Int64
@@ -220,6 +223,12 @@ func (e *NodeEntry) RecordHealth(success bool, threshold int) (changed, circuitC
 		}
 	}
 	return changed || circuitChanged, circuitChanged
+}
+
+// SlowRecovery requires an actual failed attempt a day after the circuit opened.
+func (e *NodeEntry) SlowRecovery() bool {
+	opened := e.CircuitOpenSince.Load()
+	return opened > 0 && e.LastEgressUpdate.Load() == 0 && e.LastEgressUpdateAttempt.Load()-opened >= int64(24*time.Hour)
 }
 
 // IsCircuitOpen returns true if the node is currently circuit-broken.
