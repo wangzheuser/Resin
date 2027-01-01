@@ -530,6 +530,7 @@ func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
 			response["route_failover_successes"] = v.FailoverSuccesses
 			response["route_failover_failures"] = v.FailoverFailures
 			response["route_failover_canceled"] = v.FailoverCanceled
+			response["no_ingress_deferrals_total"] = v.NoReplyDeferrals
 			response["no_ingress_shadow_windows"] = v.ShadowWindows
 			response["no_ingress_shadow_hits"] = v.ShadowHits
 			response["no_ingress_shadow_net_ok"] = v.ShadowNetOK

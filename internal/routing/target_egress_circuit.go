@@ -43,6 +43,7 @@ type failedLeaseEgress struct {
 
 // TargetEgressStats is the current in-memory target-egress circuit snapshot.
 type TargetEgressStats struct {
+	NoReplyDeferrals                                uint64
 	DeferredHandshakeNodes                          int
 	CircuitOpens, CircuitResets, CircuitExpirations uint64
 	FailoverCanceled                                uint64
@@ -54,6 +55,16 @@ type TargetEgressStats struct {
 	FailoverAttempts                                uint64
 	FailoverSuccesses                               uint64
 	FailoverFailures                                uint64
+}
+
+type noReplyKey struct {
+	targetEgressCircuitKey
+	hash node.Hash
+}
+
+type noReplyState struct {
+	first, until time.Time
+	score        int
 }
 
 type handshakeKey struct {
@@ -98,8 +109,8 @@ func (t *targetEgressCircuitTracker) deferredNode(platform string, h node.Hash, 
 	defer t.mu.Unlock()
 	now := t.now()
 	until := t.handshakes[handshakeKey{platform, h}]
-	state := t.entries[targetEgressCircuitKey{platform, ip, domain}]
-	return now.Before(until) || state.deferred(now)
+	k := targetEgressCircuitKey{platform, ip, domain}
+	return now.Before(until) || t.entries[k].deferred(now) || now.Before(t.noReply[noReplyKey{k, h}].until)
 }
 
 // A single failure affects new allocations only, without opening the circuit.
@@ -128,6 +139,7 @@ type targetEgressCircuitTracker struct {
 	successes                                       map[targetScope]map[netip.Addr]time.Time
 	successCount                                    int
 	nextSuccessPrune                                time.Time
+	noReply                                         map[noReplyKey]noReplyState
 	hasDeferred                                     atomic.Bool
 	handshakes                                      map[handshakeKey]time.Time
 	mu                                              sync.Mutex
@@ -141,6 +153,7 @@ type targetEgressCircuitTracker struct {
 	failoverFailures                                uint64
 	failoverCanceled                                uint64
 	shadow                                          map[targetEgressCircuitKey]shadowFailures
+	noReplyDeferrals                                uint64
 	shadowWindows                                   uint64
 	shadowHits                                      uint64
 	shadowNetOK                                     uint64
@@ -163,6 +176,7 @@ func newTargetEgressCircuitTracker(now func() time.Time, maxEntries int) *target
 		handshakes:   make(map[handshakeKey]time.Time),
 		entries:      make(map[targetEgressCircuitKey]targetEgressCircuitState),
 		failedLeases: make(map[string]failedLeaseEgress),
+		noReply:      make(map[noReplyKey]noReplyState),
 		shadow:       make(map[targetEgressCircuitKey]shadowFailures),
 	}
 }
@@ -427,6 +441,7 @@ func (t *targetEgressCircuitTracker) snapshot() TargetEgressStats {
 		}
 	}
 	return TargetEgressStats{
+		NoReplyDeferrals:       t.noReplyDeferrals,
 		DeferredHandshakeNodes: len(t.handshakes),
 		Open:                   open,
 		CircuitOpens:           t.circuitOpens, CircuitResets: t.circuitResets, CircuitExpirations: t.circuitExpirations,
@@ -460,6 +475,13 @@ func (t *targetEgressCircuitTracker) cleanupLocked(now time.Time) {
 		}
 	}
 	deferred := len(t.handshakes) != 0
+	for k, v := range t.noReply {
+		if now.Before(v.until) {
+			deferred = true
+		} else if !v.until.IsZero() || now.Sub(v.first) >= targetEgressEntryTTL {
+			delete(t.noReply, k)
+		}
+	}
 	for key, state := range t.entries {
 		if state.deferred(now) {
 			deferred = true
@@ -527,6 +549,7 @@ func (t *targetEgressCircuitTracker) pruneShadow(now time.Time) {
 
 // Pin the decision when the route is selected, even if this CONNECT outlives the window.
 type ConnectObservation struct {
+	hash    node.Hash
 	tracker *targetEgressCircuitTracker
 	key     targetEgressCircuitKey
 	hit     bool
@@ -544,7 +567,7 @@ func (r *Router) BeginConnectObservation(route RouteResult, target string, start
 	t.mu.Lock()
 	until := t.shadow[k].until
 	t.mu.Unlock()
-	return ConnectObservation{tracker: t, key: k, hit: !until.IsZero() && !started.Before(until.Add(-targetEgressOpenDuration)) && started.Before(until)}
+	return ConnectObservation{tracker: t, key: k, hash: route.NodeHash, hit: !until.IsZero() && !started.Before(until.Add(-targetEgressOpenDuration)) && started.Before(until)}
 }
 
 func (o ConnectObservation) Finish(netOK, both, noIngress bool) {
@@ -564,6 +587,9 @@ func (o ConnectObservation) Finish(netOK, both, noIngress bool) {
 		}
 	}
 	now := t.now()
+	if o.hash != node.Zero && (noIngress || (netOK && both)) {
+		t.observeReply(noReplyKey{k, o.hash}, now, noIngress)
+	}
 	v, ok := t.shadow[k]
 	if ok && !v.until.IsZero() {
 		if now.Before(v.until) {
@@ -607,4 +633,41 @@ func (r *Router) RecordFailoverCanceled() {
 	t.mu.Lock()
 	t.failoverCanceled++
 	t.mu.Unlock()
+}
+
+// Only new allocations prefer another path. A shared exit may have healthy peers.
+func (t *targetEgressCircuitTracker) observeReply(k noReplyKey, now time.Time, miss bool) {
+	v, ok := t.noReply[k]
+	if !v.until.IsZero() && !now.Before(v.until) {
+		v = noReplyState{}
+	}
+	if miss && now.Before(v.until) {
+		// Do not extend the cooldown on an in-flight miss.
+		v.score = 2
+		t.noReply[k] = v
+		return
+	}
+	if !miss {
+		if v.score <= 1 {
+			delete(t.noReply, k)
+		} else {
+			v.score--
+			t.noReply[k] = v
+		}
+		return
+	}
+	if !ok && len(t.noReply) >= t.maxEntries {
+		return
+	}
+	if v.first.IsZero() || now.Sub(v.first) >= targetEgressEntryTTL {
+		v = noReplyState{first: now}
+	}
+	v.score++
+	if v.score >= 3 {
+		v.until = now.Add(targetEgressOpenDuration)
+		v.score = 2
+		t.noReplyDeferrals++
+		t.hasDeferred.Store(true)
+	}
+	t.noReply[k] = v
 }

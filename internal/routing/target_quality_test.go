@@ -265,3 +265,78 @@ func TestIdleFirstDialPrefersMultipleRecentExits(t *testing.T) {
 		t.Fatalf("single success monopolized first dials: %d", hits)
 	}
 }
+
+func TestNoReplyPrefersOtherNodeWithoutEvictingLease(t *testing.T) {
+	for _, policy := range []platform.AllocationPolicy{"PREFER_IDLE_IP", "ROUND_ROBIN_IP"} {
+		t.Run(string(policy), func(t *testing.T) {
+			r, _, p := allocationFixture(t, policy, 2)
+			now := time.Unix(1000, 0)
+			tr := newTargetEgressCircuitTracker(func() time.Time { return now }, 8)
+			r.targetEgress = tr
+			const domain = "example.org"
+			a, err := r.RouteRequest(p.Name, "sticky", domain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finish := func(good bool) { r.BeginConnectObservation(a, domain, now).Finish(good, good, !good) }
+			deferred := func() bool { return tr.deferredNode(p.ID, a.NodeHash, a.EgressIP, domain) }
+			finish(false)
+			finish(false)
+			finish(true)
+			finish(false)
+			if deferred() {
+				t.Fatal("isolated misses should decay")
+			}
+			finish(false)
+			if r.TargetEgressStats().NoReplyDeferrals != 1 {
+				t.Fatal("wrong deferral count")
+			}
+			if !deferred() || tr.deferredNode(p.ID, a.NodeHash, a.EgressIP, "other.org") || tr.deferredNode("other", a.NodeHash, a.EgressIP, domain) || tr.deferredNode(p.ID, a.NodeHash, netip.MustParseAddr("192.0.2.99"), domain) {
+				t.Fatal("wrong deferral scope")
+			}
+			for range 10 {
+				b, err := r.RouteRequest(p.Name, "", domain)
+				if err != nil || b.NodeHash == a.NodeHash || b.EgressIP != a.EgressIP {
+					t.Fatal("shared exit alternative lost", err)
+				}
+			}
+			hit, err := r.RouteRequest(p.Name, "sticky", domain)
+			if err != nil || hit.NodeHash != a.NodeHash || hit.LeaseCreated {
+				t.Fatal("evicted sticky lease")
+			}
+			finish(true)
+			if !deferred() {
+				t.Fatal("single success cleared penalty")
+			}
+			finish(true)
+			if deferred() {
+				t.Fatal("successful transfers did not recover")
+			}
+			for range 3 {
+				finish(false)
+			}
+			now = now.Add(targetEgressOpenDuration)
+			if deferred() {
+				t.Fatal("penalty did not expire")
+			}
+		})
+	}
+}
+
+func TestNoReplyLastPathAndHardExclusion(t *testing.T) {
+	r, _, p := allocationFixture(t, platform.AllocationPolicyPreferIdleIP, 1)
+	a, err := r.RouteRequest(p.Name, "", "example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		r.BeginConnectObservation(a, "example.org", time.Now()).Finish(false, false, true)
+	}
+	b, err := r.RouteRequest(p.Name, "", "example.org")
+	if err != nil || b.NodeHash != a.NodeHash || b.SelectionFallback != "soft_deferred" {
+		t.Fatal("lost fallback", err)
+	}
+	if _, err = r.RouteRequestExcluding(p.Name, "", "example.org", map[netip.Addr]struct{}{a.EgressIP: {}}); !errors.Is(err, ErrNoAvailableNodes) {
+		t.Fatal(err)
+	}
+}
