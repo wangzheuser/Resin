@@ -34,20 +34,61 @@ type DialGate struct {
 	waitTimeout         time.Duration
 	mu                  sync.Mutex // Protect permit transitions and their counters together.
 	stats               DialGateStats
+	pending             map[*dialPermit]time.Time
 	waiting             atomic.Int64
 	busyTotal           atomic.Uint64
 }
 
 // DialGateStats reports current and cumulative pressure on outbound dial setup.
 type DialGateStats struct {
-	Active           int64  `json:"active"`
-	LogicalActive    int64  `json:"logical_active"`
-	BackgroundActive int64  `json:"background_active"`
-	Orphaned         int64  `json:"orphaned"`
-	Waiting          int64  `json:"waiting"`
-	AcquiredTotal    uint64 `json:"acquired_total"`
-	BusyTotal        uint64 `json:"busy_total"`
-	OrphanedTotal    uint64 `json:"orphaned_total"`
+	Active             int64                        `json:"active"`
+	LogicalActive      int64                        `json:"logical_active"`
+	BackgroundActive   int64                        `json:"background_active"`
+	Orphaned           int64                        `json:"orphaned"`
+	Waiting            int64                        `json:"waiting"`
+	AcquiredTotal      uint64                       `json:"acquired_total"`
+	BusyTotal          uint64                       `json:"busy_total"`
+	OrphanedTotal      uint64                       `json:"orphaned_total"`
+	OrphanedByProtocol map[string]CanceledDialStats `json:"orphaned_by_protocol,omitempty"`
+}
+
+// CanceledDialStats measures the gap between caller cancellation and physical release.
+type CanceledDialStats struct {
+	Pending     int64  `json:"pending"`
+	OldestMS    int64  `json:"oldest_ms"`
+	Returned    uint64 `json:"returned"`
+	MaxReturnMS int64  `json:"max_return_ms"`
+}
+
+type dialPermitKey struct{}
+
+// SetDialProtocol records the outer protocol only. Never expose user-defined tags.
+func SetDialProtocol(ctx context.Context, protocol string) {
+	p, _ := ctx.Value(dialPermitKey{}).(*dialPermit)
+	if p == nil || p.gate == nil {
+		return
+	}
+	switch protocol {
+	case "http", "socks", "wireguard", "vmess", "vless", "shadowsocks", "trojan", "hysteria", "hysteria2", "tuic", "anytls", "masque", "direct", "ssh", "shadowtls":
+	default:
+		protocol = "other"
+	}
+	p.gate.mu.Lock()
+	defer p.gate.mu.Unlock()
+	if !p.released && !p.orphaned && p.protocol == "" {
+		p.protocol = protocol
+	}
+}
+
+func (p *dialPermit) key() string {
+	protocol := p.protocol
+	if protocol == "" {
+		protocol = "unknown"
+	}
+	if p.background {
+		return "background/" + protocol
+	}
+	return "foreground/" + protocol
 }
 
 type dialScopeKey struct{}
@@ -132,6 +173,7 @@ type dialPermit struct {
 	background bool
 	released   bool
 	orphaned   bool
+	protocol   string
 }
 
 func (g *DialGate) acquire(ctx context.Context) (*dialPermit, error) {
@@ -224,6 +266,10 @@ func (p *dialPermit) Abandon() {
 	p.orphaned = true
 	g.stats.Orphaned++
 	g.stats.OrphanedTotal++
+	if g.pending == nil {
+		g.pending = make(map[*dialPermit]time.Time)
+	}
+	g.pending[p] = time.Now()
 }
 
 func (p *dialPermit) releaseLogicalLocked() {
@@ -252,6 +298,15 @@ func (p *dialPermit) Release() {
 	p.released = true
 	if p.orphaned {
 		g.stats.Orphaned--
+		if g.stats.OrphanedByProtocol == nil {
+			g.stats.OrphanedByProtocol = make(map[string]CanceledDialStats)
+		}
+		key := p.key()
+		v := g.stats.OrphanedByProtocol[key]
+		v.Returned++
+		v.MaxReturnMS = max(v.MaxReturnMS, time.Since(g.pending[p]).Milliseconds())
+		g.stats.OrphanedByProtocol[key] = v
+		delete(g.pending, p)
 	} else {
 		p.releaseLogicalLocked()
 	}
@@ -278,6 +333,20 @@ func (g *DialGate) Snapshot() DialGateStats {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	s := g.stats
+	if len(g.pending) > 0 || len(g.stats.OrphanedByProtocol) > 0 {
+		s.OrphanedByProtocol = make(map[string]CanceledDialStats, len(g.stats.OrphanedByProtocol))
+		for k, v := range g.stats.OrphanedByProtocol {
+			s.OrphanedByProtocol[k] = v
+		}
+		now := time.Now()
+		for p, when := range g.pending {
+			key := p.key()
+			v := s.OrphanedByProtocol[key]
+			v.Pending++
+			v.OldestMS = max(v.OldestMS, now.Sub(when).Milliseconds())
+			s.OrphanedByProtocol[key] = v
+		}
+	}
 	s.Waiting = g.waiting.Load()
 	s.BusyTotal = g.busyTotal.Load()
 	return s

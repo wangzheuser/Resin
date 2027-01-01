@@ -187,7 +187,8 @@ func TestDialWithSetupOrphanReserveKeepsPhysicalCapBounded(t *testing.T) {
 	releaseDial := make(chan struct{})
 	for range 2 {
 		setup, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-		_, err := DialWithSetup(setup, func(context.Context) (net.Conn, error) {
+		_, err := DialWithSetup(setup, func(ctx context.Context) (net.Conn, error) {
+			SetDialProtocol(ctx, "http")
 			started <- struct{}{}
 			<-releaseDial
 			return nil, errors.New("late dial")
@@ -199,7 +200,7 @@ func TestDialWithSetupOrphanReserveKeepsPhysicalCapBounded(t *testing.T) {
 	}
 	<-started
 	<-started
-	if stats := gate.Snapshot(); stats.Active != 2 || stats.Orphaned != 2 || stats.LogicalActive != 0 {
+	if stats := gate.Snapshot(); stats.Active != 2 || stats.Orphaned != 2 || stats.LogicalActive != 0 || stats.OrphanedByProtocol["foreground/http"].Pending != 2 {
 		t.Fatalf("orphaned gate stats = %+v", stats)
 	}
 

@@ -185,3 +185,41 @@ func TestDialGateConcurrentAbandonRelease(t *testing.T) {
 		}
 	}
 }
+
+func TestCanceledDialStats(t *testing.T) {
+	g := NewDialGate(DialGateConfig{Concurrency: 2})
+	for _, tc := range []struct {
+		protocol, key string
+		background    bool
+	}{{"wireguard", "background/wireguard", true}, {"private.example", "foreground/other", false}} {
+		ctx := context.Background()
+		if tc.background {
+			ctx = WithBackgroundDial(ctx)
+		}
+		p, err := g.acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx = context.WithValue(ctx, dialPermitKey{}, p)
+		SetDialProtocol(ctx, tc.protocol)
+		SetDialProtocol(ctx, "socks")
+		p.Abandon()
+		p.Abandon()
+		g.pending[p] = time.Now().Add(-time.Second)
+		first := g.Snapshot()
+		v := first.OrphanedByProtocol[tc.key]
+		if first.Active != 1 || first.LogicalActive != 0 || v.Pending != 1 || v.OldestMS < 1000 {
+			t.Fatal(first)
+		}
+		p.Release()
+		p.Release()
+		last := g.Snapshot()
+		v = last.OrphanedByProtocol[tc.key]
+		if v.Pending != 0 || v.Returned != 1 || v.MaxReturnMS < 1000 || last.Active != 0 || first.OrphanedByProtocol[tc.key].Returned != 0 {
+			t.Fatal(last)
+		}
+	}
+	if len(g.pending) != 0 || len(g.Snapshot().OrphanedByProtocol) != 2 {
+		t.Fatal(g.Snapshot())
+	}
+}

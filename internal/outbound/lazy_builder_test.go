@@ -1138,3 +1138,43 @@ func TestCachedBuilderClosedOwnerDoesNotCancelSharedWaiter(t *testing.T) {
 		t.Fatal("last owner left outbound alive")
 	}
 }
+
+type lateDialOutbound struct {
+	adapter.Outbound
+	conn   net.Conn
+	cancel context.CancelFunc
+	err    error
+}
+
+func (o lateDialOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	o.cancel()
+	return o.conn, o.err
+}
+
+func TestDescriptorClosesLateDialBeforeRelease(t *testing.T) {
+	for _, dialErr := range []error{nil, errors.New("incomplete handshake")} {
+		ctx, cancel := context.WithCancel(context.Background())
+		client, server := net.Pipe()
+		defer server.Close()
+		defer client.Close()
+		released := 0
+		d := outboundDescriptor{acquire: func(context.Context) (adapter.Outbound, func(), error) {
+			return lateDialOutbound{conn: client, cancel: cancel, err: dialErr}, func() {
+				released++
+				_ = server.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+				if _, err := server.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+					t.Errorf("socket still open at release: %v", err)
+				}
+			}, nil
+		}}
+		conn, err := d.DialContext(ctx, "tcp", M.Socksaddr{})
+		cancel()
+		want := dialErr
+		if want == nil {
+			want = context.Canceled
+		}
+		if conn != nil || !errors.Is(err, want) || released != 1 {
+			t.Errorf("conn=%t err=%v released=%d", conn != nil, err, released)
+		}
+	}
+}

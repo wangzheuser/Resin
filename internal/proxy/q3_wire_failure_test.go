@@ -232,7 +232,12 @@ func testH2Wait(t *testing.T, block string, withC bool) {
 			}
 			reqCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{WroteHeaders: func() { headers.Add(1) }})
+			wrote := make(chan struct{})
+			reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{WroteHeaders: func() {
+				if headers.Add(1) == 1 {
+					close(wrote)
+				}
+			}})
 			method := "GET"
 			if mode == "post" {
 				method = "POST"
@@ -289,6 +294,14 @@ func testH2Wait(t *testing.T, block string, withC bool) {
 				wantErr = context.Canceled
 			case withC && mode != "post" && mode != "body":
 				wantC, wantErr = 1, nil
+			}
+			// HTTP/2 reads responses concurrently with the writer's trace hook.
+			if wantB+wantC > 0 && err == nil {
+				select {
+				case <-wrote:
+				case <-ctx.Done():
+					t.Fatal("missing WroteHeaders for delivered request")
+				}
 			}
 			t.Logf("Q4 block=%s alt=%t mode=%s h2=%t legal=%t b_dial=%d b_read=%d b_bytes=%d c_dial=%d c_read=%d c_bytes=%d headers=%d err=%v", block, withC, mode, wrongProto.Load() == 0, legal, dials.Load(), delivered.Load(), bytes.Load(), cDial.Load(), cHit.Load(), cBytes.Load(), headers.Load(), err)
 			if !legal || wrongProto.Load() != 0 || dials.Load() != 1 || delivered.Load() != wantB || cDial.Load() != wantC || cHit.Load() != wantC || headers.Load() != wantB+wantC || bytes.Load() != 0 || cBytes.Load() != 0 || !errors.Is(err, wantErr) {

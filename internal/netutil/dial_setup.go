@@ -29,6 +29,9 @@ func DialWithSetup(setup context.Context, dial func(context.Context) (net.Conn, 
 		return nil, gateErr
 	}
 	lifetime, cancel := context.WithCancel(context.WithoutCancel(setup))
+	if permit.gate != nil {
+		lifetime = context.WithValue(lifetime, dialPermitKey{}, permit)
+	}
 	stop := context.AfterFunc(setup, cancel)
 	type dialResult struct {
 		conn net.Conn

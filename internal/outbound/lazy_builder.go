@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -191,12 +192,20 @@ func (d *outboundDescriptor) Network() []string      { return d.metadata.network
 func (d *outboundDescriptor) Dependencies() []string { return d.metadata.dependencyList() }
 
 func (d *outboundDescriptor) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	netutil.SetDialProtocol(ctx, d.Type())
 	ob, release, err := d.getOutbound(ctx)
 	if err != nil {
 		return nil, err
 	}
 	conn, err := ob.DialContext(ctx, network, destination)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
+		// A late socket still belongs to this lease until it has been closed.
+		if conn != nil {
+			_ = conn.Close()
+		}
 		release()
 		return nil, err
 	}
