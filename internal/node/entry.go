@@ -276,6 +276,7 @@ type EgressVerification struct {
 	CheckedAt time.Time
 	Stable    bool
 	Drifted   bool
+	Failures  uint8
 	Outbound  *adapter.Outbound `json:"-"`
 }
 
@@ -307,8 +308,13 @@ func (e *NodeEntry) ApplyEgressVerification(sample EgressVerification) bool {
 		return false
 	}
 	previous := e.EgressVerification()
-	if !sample.Stable && previous.Outbound == sample.Outbound {
-		sample.Drifted = sample.Drifted || previous.Drifted
+	sample.Failures = 0
+	if !sample.Stable {
+		sample.Failures = 1
+		if previous.Outbound == sample.Outbound && previous.IP == sample.IP {
+			sample.Drifted = sample.Drifted || previous.Drifted
+			sample.Failures = min(previous.Failures+1, 4)
+		}
 	}
 	e.egressVerification.Store(&sample)
 	return e.Outbound.Load() == sample.Outbound

@@ -414,8 +414,8 @@ func (a *resinApp) startBackgroundServices() {
 	a.topoRuntime.probeMgr.Start()
 	log.Println("Probe manager started (batch 2)")
 	if a.egressIntel != nil {
-		a.egressIntel.Start(a.topoRuntime.pool, func(ctx context.Context, entry *node.NodeEntry) (netip.Addr, error) {
-			return probe.ObserveEgress(ctx, entry, a.envCfg.ProbeTimeout)
+		a.egressIntel.Start(a.topoRuntime.pool, func(ctx context.Context, entry *node.NodeEntry, round int) (netip.Addr, error) {
+			return probe.ObserveEgress(ctx, entry, a.envCfg.ProbeTimeout, round)
 		}, a.topoRuntime.probeMgr.TriggerImmediateEgressProbe)
 	}
 

@@ -293,7 +293,7 @@ func testRestartWithAllocation(t *testing.T, policy string) {
 		}
 		var observations atomic.Int32
 		verifier := &egressintel.Service{}
-		verifier.Start(pool2, func(context.Context, *node.NodeEntry) (netip.Addr, error) {
+		verifier.Start(pool2, func(context.Context, *node.NodeEntry, int) (netip.Addr, error) {
 			observations.Add(1)
 			return egressIP, nil
 		}, nil)

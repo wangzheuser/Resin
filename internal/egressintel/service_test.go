@@ -69,7 +69,7 @@ func TestScanDeduplicatesClassifiesAndVerifies(t *testing.T) {
 	var stableSamples atomic.Int32
 	var rotatingSamples atomic.Int32
 	var retries atomic.Int32
-	observe := func(_ context.Context, entry *node.NodeEntry) (netip.Addr, error) {
+	observe := func(_ context.Context, entry *node.NodeEntry, _ int) (netip.Addr, error) {
 		if entry == rotating && rotatingSamples.Add(1) == 2 {
 			return changed, nil
 		}
@@ -138,7 +138,7 @@ func TestScanPrioritizesNeverVerifiedNodes(t *testing.T) {
 		t.Fatal("missing fixture intelligence")
 	}
 	var calls, firstChecks atomic.Int32
-	observe := func(_ context.Context, entry *node.NodeEntry) (netip.Addr, error) {
+	observe := func(_ context.Context, entry *node.NodeEntry, _ int) (netip.Addr, error) {
 		calls.Add(1)
 		if entry == pending {
 			firstChecks.Add(1)
@@ -177,11 +177,14 @@ func TestByIPScanVerifiesWithoutClassificationAndResamplesMismatch(t *testing.T)
 				entry.LatencyTable.Update("example.com", time.Millisecond, time.Minute)
 				pool.RecordResult(hash, true)
 				var calls, resamples atomic.Int32
-				observe := func(_ context.Context, got *node.NodeEntry) (netip.Addr, error) {
+				observe := func(_ context.Context, got *node.NodeEntry, round int) (netip.Addr, error) {
 					if got != entry {
 						t.Error("verification changed node instance")
 					}
 					n := calls.Add(1)
+					if round != int(n) {
+						t.Errorf("round %d, want %d", round, n)
+					}
 					if outcome == "failure" {
 						return netip.Addr{}, errors.New("probe failed")
 					}
@@ -240,7 +243,7 @@ func TestByIPServiceColdStartWarmsUpWithoutRoutingOrClassification(t *testing.T)
 	entry.LatencyTable.Update("example.com", time.Millisecond, time.Minute)
 	pool.RecordResult(hash, true)
 	var calls atomic.Int32
-	s.Start(pool, func(context.Context, *node.NodeEntry) (netip.Addr, error) {
+	s.Start(pool, func(context.Context, *node.NodeEntry, int) (netip.Addr, error) {
 		calls.Add(1)
 		return ip, nil
 	}, nil)
@@ -273,7 +276,7 @@ func TestVerificationCompletionLogIsAnonymous(t *testing.T) {
 	ip := netip.MustParseAddr("1.1.1.1")
 	entry.SetEgressIP(ip)
 	pool.RecordResult(hash, true)
-	s.scan(context.Background(), pool, func(context.Context, *node.NodeEntry) (netip.Addr, error) {
+	s.scan(context.Background(), pool, func(context.Context, *node.NodeEntry, int) (netip.Addr, error) {
 		return netip.Addr{}, errors.New("test-auth-marker 192.0.2.9 https://test-user:test-auth-marker@example.test")
 	}, nil)
 	text := output.String()
@@ -313,7 +316,7 @@ func TestScanOrdersPendingBySuccessfulSampleAge(t *testing.T) {
 		create(i, time.Now())
 	}
 	historical := create(48, time.Now().Add(-24*time.Hour))
-	s.scan(context.Background(), pool, func(context.Context, *node.NodeEntry) (netip.Addr, error) {
+	s.scan(context.Background(), pool, func(context.Context, *node.NodeEntry, int) (netip.Addr, error) {
 		return ip, nil
 	}, nil)
 	if !historical.EgressVerification().Stable {
@@ -341,7 +344,7 @@ func TestScanRechecksSameIPOutboundOwnerImmediately(t *testing.T) {
 	second := testutil.NewNoopOutbound()
 	entry.Outbound.Store(&second)
 	var calls atomic.Int32
-	s.scan(context.Background(), pool, func(context.Context, *node.NodeEntry) (netip.Addr, error) {
+	s.scan(context.Background(), pool, func(context.Context, *node.NodeEntry, int) (netip.Addr, error) {
 		calls.Add(1)
 		return ip, nil
 	}, nil)
@@ -385,7 +388,7 @@ func TestScanBalancesRenewalBacklogAndRecentDistinctSamples(t *testing.T) {
 		failed.RecordEgressVerification(failed.GetEgressIP(), now.Add(-6*time.Minute), false)
 	}
 	var calls atomic.Int32
-	s.scan(context.Background(), pool, func(_ context.Context, entry *node.NodeEntry) (netip.Addr, error) {
+	s.scan(context.Background(), pool, func(_ context.Context, entry *node.NodeEntry, _ int) (netip.Addr, error) {
 		calls.Add(1)
 		return entry.GetEgressIP(), nil
 	}, nil)
@@ -398,4 +401,102 @@ func TestScanBalancesRenewalBacklogAndRecentDistinctSamples(t *testing.T) {
 			t.Errorf("missed node %d", entry.Hash[0])
 		}
 	}
+}
+
+func TestVerificationBackoffAndReset(t *testing.T) {
+	e := node.NewNodeEntry(node.Hash{1}, nil, time.Now(), 0)
+	ip := netip.MustParseAddr("1.1.1.1")
+	e.SetEgressIP(ip)
+	for _, minutes := range []int{5, 15, 30, 60, 60} {
+		e.RecordEgressVerification(ip, time.Now(), false)
+		if got := retryDelay(e.EgressVerification().Failures); got != time.Duration(minutes)*time.Minute {
+			t.Fatalf("delay %v want %d min", got, minutes)
+		}
+	}
+	e.RecordEgressVerification(ip, time.Now(), true)
+	if e.EgressVerification().Failures != 0 {
+		t.Fatal("success did not reset")
+	}
+	e.RecordEgressVerification(ip, time.Now(), false)
+	out := testutil.NewNoopOutbound()
+	e.Outbound.Store(&out)
+	e.RecordEgressVerification(ip, time.Now(), false)
+	if e.EgressVerification().Failures != 1 {
+		t.Fatal("new outbound inherited failures")
+	}
+}
+
+func TestColdHintIsOnlyPriority(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{MaxLatencyTableEntries: 4, MaxConsecutiveFailures: func() int { return 3 }})
+	p := platform.NewPlatform("p", "p", nil, nil)
+	p.AllocationPolicy = platform.AllocationPolicyRandomIP
+	pool.RegisterPlatform(p)
+	now := time.Now()
+	add := func(id byte, age time.Duration) *node.NodeEntry {
+		h := node.Hash{id}
+		pool.AddNodeFromSub(h, nil, "sub")
+		e, _ := pool.GetEntry(h)
+		out := testutil.NewNoopOutbound()
+		e.Outbound.Store(&out)
+		e.SetEgressIP(netip.AddrFrom4([4]byte{8, 8, 8, id}))
+		e.LastEgressUpdate.Store(now.Add(-age).UnixNano())
+		e.LatencyTable.Update("example.org", time.Millisecond, time.Minute)
+		pool.RecordResult(h, true)
+		return e
+	}
+	add(1, 24*time.Hour)
+	add(2, 23*time.Hour)
+	for i := byte(3); i < 18; i++ {
+		add(i, time.Second)
+	}
+	warm := add(18, 2*time.Hour)
+	warm.RecordEgressVerification(warm.GetEgressIP(), now.Add(-15*time.Minute), true)
+	dir := t.TempDir()
+	saveVerificationHints(dir, pool)
+	s := &Service{hints: readVerificationHints(dir)}
+	if len(s.hints) != 1 {
+		t.Fatal("missing hint")
+	}
+	out := testutil.NewNoopOutbound()
+	warm.Outbound.Store(&out)
+	pool.RebuildPlatform(p)
+	if p.View().Contains(warm.Hash) {
+		t.Fatal("hint granted access")
+	}
+	var calls atomic.Int32
+	s.scan(context.Background(), pool, func(_ context.Context, e *node.NodeEntry, _ int) (netip.Addr, error) {
+		if e == warm {
+			calls.Add(1)
+			if p.View().Contains(warm.Hash) {
+				t.Error("allowed before both rounds")
+			}
+		}
+		return e.GetEgressIP(), nil
+	}, nil)
+	if calls.Load() != 2 || !p.View().Contains(warm.Hash) {
+		t.Fatal("cold hint not reverified", calls.Load())
+	}
+}
+
+func TestRepeatedFailureIsNotRetriedEarly(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{MaxLatencyTableEntries: 4, MaxConsecutiveFailures: func() int { return 3 }})
+	p := platform.NewPlatform("p", "p", nil, nil)
+	p.AllocationPolicy = platform.AllocationPolicyRandomIP
+	pool.RegisterPlatform(p)
+	h := node.Hash{1}
+	pool.AddNodeFromSub(h, nil, "sub")
+	e, _ := pool.GetEntry(h)
+	out := testutil.NewNoopOutbound()
+	e.Outbound.Store(&out)
+	ip := netip.MustParseAddr("1.1.1.1")
+	e.SetEgressIP(ip)
+	pool.RecordResult(h, true)
+	for range 2 {
+		e.RecordEgressVerification(ip, time.Now().Add(-10*time.Minute), false)
+	}
+	s := &Service{}
+	s.scan(context.Background(), pool, func(context.Context, *node.NodeEntry, int) (netip.Addr, error) {
+		t.Error("retried before 15 minutes")
+		return ip, nil
+	}, nil)
 }

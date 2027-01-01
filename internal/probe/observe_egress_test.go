@@ -107,3 +107,33 @@ func TestObservationFailureStages(t *testing.T) {
 		})
 	}
 }
+
+type traceHostOutbound struct {
+	adapter.Outbound
+	host chan string
+}
+
+func (o traceHostOutbound) DialContext(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
+	o.host <- dest.Fqdn
+	return nil, errors.New("stop before network")
+}
+
+func TestObserveEgressRoundHosts(t *testing.T) {
+	hosts := make(chan string, 2)
+	e := node.NewNodeEntry(node.Hash{1}, nil, time.Now(), 1)
+	var out adapter.Outbound = traceHostOutbound{host: hosts}
+	e.Outbound.Store(&out)
+	for i, want := range []string{"cloudflare.com", "www.cloudflare.com"} {
+		if _, err := ObserveEgress(context.Background(), e, time.Second, i+1); err == nil {
+			t.Fatal("missing dial error")
+		}
+		select {
+		case got := <-hosts:
+			if got != want {
+				t.Fatalf("round %d host %q, want %q", i+1, got, want)
+			}
+		default:
+			t.Fatal("missing dial")
+		}
+	}
+}

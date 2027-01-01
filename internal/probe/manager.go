@@ -1201,9 +1201,14 @@ func ObservationFailure(err error) (result, stage string) {
 	return "probe_error", "unknown"
 }
 
-func ObserveEgress(ctx context.Context, entry *node.NodeEntry, timeout time.Duration) (netip.Addr, error) {
+func ObserveEgress(ctx context.Context, entry *node.NodeEntry, timeout time.Duration, round int) (netip.Addr, error) {
 	ctx = netutil.WithBackgroundDial(ctx)
-	return observeEgress(ctx, entry, timeout, egressTraceURL)
+	// Check both trace hosts on fresh connections without increasing the probe budget.
+	url := egressTraceURL
+	if round == 2 {
+		url = "https://www.cloudflare.com/cdn-cgi/trace"
+	}
+	return observeEgress(ctx, entry, timeout, url)
 }
 
 func observeEgress(ctx context.Context, entry *node.NodeEntry, timeout time.Duration, url string) (netip.Addr, error) {

@@ -37,6 +37,7 @@ type Service struct {
 	done       chan struct{}
 	nextLookup time.Time
 	budgetDay  string
+	hints      map[string]int64
 }
 
 func New(repo *state.CacheRepo, key string, limit int, ttl time.Duration) (*Service, error) {
@@ -62,7 +63,7 @@ func (s *Service) Lookup(ip netip.Addr) (model.EgressIntel, bool) {
 	return result, ok || result.Public != nil
 }
 
-func (s *Service) Start(pool *topology.GlobalNodePool, observe func(context.Context, *node.NodeEntry) (netip.Addr, error), resample func(node.Hash)) {
+func (s *Service) Start(pool *topology.GlobalNodePool, observe func(context.Context, *node.NodeEntry, int) (netip.Addr, error), resample func(node.Hash)) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.done = make(chan struct{})
@@ -70,6 +71,8 @@ func (s *Service) Start(pool *topology.GlobalNodePool, observe func(context.Cont
 		defer close(s.done)
 		var updates sync.WaitGroup
 		if s.Public != nil {
+			s.hints = readVerificationHints(s.Public.dir)
+			defer saveVerificationHints(s.Public.dir, pool)
 			updates.Go(func() { s.Public.run(ctx) })
 		}
 		defer updates.Wait()
@@ -93,7 +96,20 @@ func (s *Service) Stop() {
 	}
 }
 
-func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, observe func(context.Context, *node.NodeEntry) (netip.Addr, error), resample func(node.Hash)) {
+func retryDelay(failures uint8) time.Duration {
+	switch failures {
+	case 0, 1:
+		return 5 * time.Minute
+	case 2:
+		return 15 * time.Minute
+	case 3:
+		return 30 * time.Minute
+	default:
+		return time.Hour
+	}
+}
+
+func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, observe func(context.Context, *node.NodeEntry, int) (netip.Addr, error), resample func(node.Hash)) {
 	now := time.Now()
 	day := now.UTC().Format(time.DateOnly)
 	if s.lookup != nil && day != s.budgetDay {
@@ -145,6 +161,7 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 		dueAt      time.Time
 		lastSample int64
 		renew      bool
+		hinted     bool
 	}
 	var candidates []candidate
 	verified := make(map[netip.Addr]bool)
@@ -154,7 +171,7 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 		if previous.IP != ip || previous.Outbound != entry.Outbound.Load() {
 			previous = node.EgressVerification{}
 		}
-		checkAfter := 5 * time.Minute
+		checkAfter := retryDelay(previous.Failures)
 		if previous.Stable {
 			checkAfter = platform.EgressVerificationTTL * 3 / 4
 			if now.Before(previous.CheckedAt.Add(platform.EgressVerificationTTL)) {
@@ -180,7 +197,15 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 			if !previous.Stable && !previous.CheckedAt.IsZero() && sample <= previous.CheckedAt.UnixNano() {
 				sample = 0
 			}
-			candidates = append(candidates, candidate{entry, ip, dueAt, sample, previous.Stable})
+			// A previous process may prioritize a fresh check, never authorize a route.
+			hinted := false
+			if previous.CheckedAt.IsZero() && len(s.hints) > 0 {
+				if checked := s.hints[hintKey(entry.Hash, ip)]; checked <= now.UnixNano() && checked > now.Add(-platform.EgressVerificationTTL).UnixNano() {
+					sample = checked
+					hinted = true
+				}
+			}
+			candidates = append(candidates, candidate{entry, ip, dueAt, sample, previous.Stable, hinted})
 			break
 		}
 	}
@@ -202,7 +227,12 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 				pending = append(pending, item)
 			}
 		}
-		sort.SliceStable(pending, func(i, j int) bool { return pending[i].lastSample > pending[j].lastSample })
+		sort.SliceStable(pending, func(i, j int) bool {
+			if pending[i].hinted != pending[j].hinted {
+				return pending[i].hinted
+			}
+			return pending[i].lastSample > pending[j].lastSample
+		})
 		duplicates := pending[:0]
 		for _, item := range pending {
 			if verified[item.ip] {
@@ -232,10 +262,10 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 					}
 					outbound := item.entry.Outbound.Load()
 					round := 1
-					observed, err := observe(ctx, item.entry)
+					observed, err := observe(ctx, item.entry, round)
 					if err == nil && ctx.Err() == nil && observed.Unmap() == item.ip && item.entry.GetEgressIP() == item.ip && item.entry.Outbound.Load() == outbound {
 						round++
-						observed, err = observe(ctx, item.entry)
+						observed, err = observe(ctx, item.entry, round)
 					}
 					current, ok := pool.GetEntry(item.entry.Hash)
 					checkedAt := time.Now()
