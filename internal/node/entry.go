@@ -40,6 +40,7 @@ type NodeEntry struct {
 	// Recovery counters belong to this process and node, including shared subscriptions.
 	RecoveryAttempts         atomic.Uint64
 	RecoverySuccesses        atomic.Uint64
+	LastRouteSuccess         atomic.Int64 // Process-local priority for background identity checks only.
 	LastEgressRecheckSuccess atomic.Int64 // Process-local time of the last successful overdue recheck.
 	LastEgressUpdate         atomic.Int64 // unix-nano of last successful egress-IP sample
 	// Probe-attempt timestamps (unix-nano). These are updated regardless of

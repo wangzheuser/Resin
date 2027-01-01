@@ -509,3 +509,54 @@ func TestRepeatedFailureIsNotRetriedEarly(t *testing.T) {
 		return ip, nil
 	}, nil)
 }
+
+func TestDefaultSamplesKeepRequiredBudgetAndPrioritizeUsedNodes(t *testing.T) {
+	pool := topology.NewGlobalNodePool(topology.PoolConfig{MaxLatencyTableEntries: 4, MaxConsecutiveFailures: func() int { return 3 }})
+	def := platform.NewPlatform(platform.DefaultPlatformID, platform.DefaultPlatformName, nil, nil)
+	def.AllocationPolicy = platform.AllocationPolicyPreferIdleIP
+	pool.RegisterPlatform(def)
+	strict := platform.NewPlatform("strict", "strict", nil, []string{"us"})
+	strict.AllocationPolicy = platform.AllocationPolicyRandomIP
+	pool.RegisterPlatform(strict)
+	var used *node.NodeEntry
+	for i := byte(1); i <= 16; i++ {
+		h := node.Hash{i}
+		pool.AddNodeFromSub(h, nil, "sub")
+		e, _ := pool.GetEntry(h)
+		out := testutil.NewNoopOutbound()
+		e.Outbound.Store(&out)
+		e.SetEgressIP(netip.AddrFrom4([4]byte{8, 8, 8, i}))
+		e.SetEgressRegion("us")
+		if i > 12 {
+			e.SetEgressRegion("ca")
+			used = e
+		}
+		e.LastEgressUpdate.Store(time.Now().Add(-time.Duration(i) * time.Minute).UnixNano())
+		e.LatencyTable.Update("example.org", time.Millisecond, time.Minute)
+		pool.RecordResult(h, true)
+	}
+	pool.RebuildPlatform(def)
+	used.LastRouteSuccess.Store(time.Now().UnixNano())
+	var required, sampled, resampled atomic.Int32
+	s := &Service{}
+	s.scan(context.Background(), pool, func(_ context.Context, e *node.NodeEntry, round int) (netip.Addr, error) {
+		if round == 1 {
+			if e.GetEgressRegion() == "us" {
+				required.Add(1)
+			} else {
+				sampled.Add(1)
+			}
+		}
+		if e == used {
+			return netip.MustParseAddr("1.1.1.1"), nil
+		}
+		return e.GetEgressIP(), nil
+	}, func(h node.Hash) {
+		if h == used.Hash {
+			resampled.Add(1)
+		}
+	})
+	if required.Load() != verificationBatch || sampled.Load() != defaultBatch || !used.EgressDrifted() || resampled.Load() != 1 || strict.View().Contains(used.Hash) {
+		t.Fatalf("required=%d sampled=%d resampled=%d drifted=%v", required.Load(), sampled.Load(), resampled.Load(), used.EgressDrifted())
+	}
+}

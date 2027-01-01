@@ -949,6 +949,9 @@ func (r *Router) RecordTargetEgressSuccess(route RouteResult, target string) {
 	if r == nil {
 		return
 	}
+	if e := route.entry; e != nil && route.outbound != nil && e.Outbound.Load() == route.outbound && e.GetEgressIP() == route.EgressIP {
+		e.LastRouteSuccess.Store(time.Now().UnixNano())
+	}
 	r.targetEgress.recordSuccess(route.PlatformID, route.EgressIP, target, route.NodeHash)
 }
 

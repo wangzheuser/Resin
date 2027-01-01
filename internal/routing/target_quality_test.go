@@ -88,6 +88,9 @@ func TestTargetQualityFallbackAndScope(t *testing.T) {
 		t.Fatal("failure did not decay")
 	}
 	r.RecordTargetEgressSuccess(first, "example.org")
+	if first.entry.LastRouteSuccess.Load() == 0 {
+		t.Fatal("missing traffic sample")
+	}
 	if !tr.recentSuccess(plat.ID, "example.org", first.EgressIP, first.NodeHash) || tr.hasSuccess("other", "example.org") || tr.hasSuccess(plat.ID, "elsewhere.org") {
 		t.Fatal("success crossed scope")
 	}

@@ -23,6 +23,7 @@ const (
 	scanInterval        = time.Minute
 	classificationBatch = 8
 	verificationBatch   = 8
+	defaultBatch        = 2
 )
 
 type Service struct {
@@ -126,12 +127,15 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 	}
 	s.mu.Unlock()
 
+	var defaultPlatform *platform.Platform
 	var restricted, verificationPlatforms []*platform.Platform
 	pool.RangePlatforms(func(plat *platform.Platform) bool {
 		if plat.EgressFilter.Active() {
 			restricted = append(restricted, plat)
 		} else if plat.AllocationPolicy.ByIP() {
 			verificationPlatforms = append(verificationPlatforms, plat)
+		} else if plat.ID == platform.DefaultPlatformID {
+			defaultPlatform = plat
 		}
 		return true
 	})
@@ -143,7 +147,7 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 		ip := entry.GetEgressIP().Unmap()
 		if isPublicIP(ip) && entry.IsHealthy() && !entry.IsDisabledBySubscriptions(subLookup) {
 			ips[ip] = struct{}{}
-			if len(verificationPlatforms) > 0 {
+			if len(verificationPlatforms) > 0 || defaultPlatform != nil {
 				nodes = append(nodes, entry)
 			}
 		}
@@ -161,8 +165,9 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 		lastSample int64
 		renew      bool
 		hinted     bool
+		lastUse    int64
 	}
-	var candidates []candidate
+	var candidates, samples []candidate
 	verified := make(map[netip.Addr]bool)
 	for _, entry := range nodes {
 		ip := entry.GetEgressIP().Unmap()
@@ -180,6 +185,7 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 		if now.Before(previous.CheckedAt.Add(checkAfter)) {
 			continue
 		}
+		required := false
 		for _, plat := range verificationPlatforms {
 			if !pool.MatchesPlatformLabels(plat, entry, subLookup) {
 				continue
@@ -190,25 +196,32 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 					continue
 				}
 			}
-			dueAt := previous.CheckedAt.Add(checkAfter)
-			sample := entry.LastEgressUpdate.Load()
-			// A failed check supersedes the older sample until the next successful probe.
-			if !previous.Stable && !previous.CheckedAt.IsZero() && sample <= previous.CheckedAt.UnixNano() {
-				sample = 0
-			}
-			// A previous process may prioritize a fresh check, never authorize a route.
-			hinted := false
-			if previous.CheckedAt.IsZero() && len(s.hints) > 0 {
-				if checked := s.hints[hintKey(entry.Hash, ip)]; checked <= now.UnixNano() && checked > now.Add(-platform.EgressVerificationTTL).UnixNano() {
-					sample = checked
-					hinted = true
-				} else if checked < 0 && -checked > now.Add(-platform.EgressVerificationTTL).UnixNano() && -checked <= now.UnixNano() && sample <= -checked {
-					sample = 0
-					dueAt = time.Unix(0, -checked)
-				}
-			}
-			candidates = append(candidates, candidate{entry, ip, dueAt, sample, previous.Stable, hinted})
+			required = true
 			break
+		}
+		dueAt := previous.CheckedAt.Add(checkAfter)
+		sample := entry.LastEgressUpdate.Load()
+		// A failed check supersedes the older sample until the next successful probe.
+		if !previous.Stable && !previous.CheckedAt.IsZero() && sample <= previous.CheckedAt.UnixNano() {
+			sample = 0
+		}
+		// A previous process may prioritize a fresh check, never authorize a route.
+		hinted := false
+		if previous.CheckedAt.IsZero() && len(s.hints) > 0 {
+			if checked := s.hints[hintKey(entry.Hash, ip)]; checked <= now.UnixNano() && checked > now.Add(-platform.EgressVerificationTTL).UnixNano() {
+				sample = checked
+				hinted = true
+			} else if checked < 0 && -checked > now.Add(-platform.EgressVerificationTTL).UnixNano() && -checked <= now.UnixNano() && sample <= -checked {
+				sample = 0
+				dueAt = time.Unix(0, -checked)
+			}
+		}
+		item := candidate{entry: entry, ip: ip, dueAt: dueAt, lastSample: sample, renew: previous.Stable, hinted: hinted}
+		if required {
+			candidates = append(candidates, item)
+		} else if defaultPlatform != nil && defaultPlatform.View().Contains(entry.Hash) {
+			item.lastUse = entry.LastRouteSuccess.Load()
+			samples = append(samples, item)
 		}
 	}
 	sort.SliceStable(candidates, func(left, right int) bool {
@@ -249,9 +262,12 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 		}
 		candidates = append(batch, duplicates[:verificationBatch-len(batch)]...)
 	}
-	if len(candidates) > 0 {
+	run := func(ctx context.Context, candidates []candidate, scope string) {
+		if len(candidates) == 0 {
+			return
+		}
 		var workers sync.WaitGroup
-		jobs := make(chan candidate, verificationBatch)
+		jobs := make(chan candidate, len(candidates))
 		for _, item := range candidates {
 			jobs <- item
 		}
@@ -294,7 +310,7 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 						}
 					}
 					digest := sha256.Sum256([]byte(item.entry.Hash.Hex()))
-					log.Printf("[egress_verify] node=%x stable=%t result=%s round=%d stage=%s checked=%s elapsed_ms=%d", digest[:6], stable, result, round, stage, checkedAt.UTC().Format(time.RFC3339Nano), checkedAt.Sub(started).Milliseconds())
+					log.Printf("[egress_verify] node=%x stable=%t result=%s round=%d stage=%s checked=%s elapsed_ms=%d scope=%s", digest[:6], stable, result, round, stage, checkedAt.UTC().Format(time.RFC3339Nano), checkedAt.Sub(started).Milliseconds(), scope)
 				}
 			})
 		}
@@ -317,8 +333,25 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 			s.saveVerificationHints(s.Public.dir, time.Now())
 		}
 	}
+	run(ctx, candidates, "required")
 	for _, plat := range verificationPlatforms {
 		pool.RebuildPlatform(plat)
+	}
+	// Sample only uncovered default routes in the time left before the next scan.
+	if len(samples) > 0 {
+		sort.SliceStable(samples, func(i, j int) bool {
+			a, b := samples[i], samples[j]
+			if a.lastUse != b.lastUse {
+				return a.lastUse > b.lastUse
+			}
+			if a.hinted != b.hinted {
+				return a.hinted
+			}
+			return a.lastSample > b.lastSample
+		})
+		sampleCtx, cancel := context.WithDeadline(ctx, now.Add(scanInterval))
+		defer cancel()
+		run(sampleCtx, samples[:min(len(samples), defaultBatch)], "default")
 	}
 }
 
