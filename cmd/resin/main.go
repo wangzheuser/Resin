@@ -713,18 +713,21 @@ func (a *runtimeStatsAdapter) InboundStats() (int, int, int, uint64) {
 	return a.admission()
 }
 
-func (a *runtimeStatsAdapter) TotalNodes() int { return a.pool.Size() }
-
-func (a *runtimeStatsAdapter) HealthyNodes() int {
-	count := 0
-	isHealthyAndEnabled := a.pool.MakeHealthyAndEnabledEvaluator()
+func (a *runtimeStatsAdapter) NodeCounts() metrics.NodeCounts {
+	var counts metrics.NodeCounts
+	lookup := a.pool.MakeSubLookup()
 	a.pool.RangeNodes(func(_ node.Hash, entry *node.NodeEntry) bool {
-		if isHealthyAndEnabled(entry) {
-			count++
+		counts.Total++
+		if entry.HasOutbound() && !entry.IsDisabledBySubscriptions(lookup) {
+			if entry.IsHealthy() {
+				counts.Healthy++
+			} else if entry.SlowRecovery() {
+				counts.SlowRecovery++
+			}
 		}
 		return true
 	})
-	return count
+	return counts
 }
 
 func (a *runtimeStatsAdapter) EgressIPCount() int {

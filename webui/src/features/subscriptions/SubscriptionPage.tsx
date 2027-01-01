@@ -21,7 +21,7 @@ import { useI18n } from "../../i18n";
 import { formatApiErrorMessage } from "../../lib/error-message";
 import { formatDateTime, formatGoDuration, formatRelativeTime } from "../../lib/time";
 import { listPlatforms } from "../platforms/api";
-import { healthPercent } from "./health";
+import { allInSlowRecovery, healthPercent } from "./health";
 import type { Platform } from "../platforms/types";
 import {
   cleanupSubscriptionCircuitOpenNodes,
@@ -733,6 +733,7 @@ export function SubscriptionPage() {
           const s = info.row.original;
           return <div className="subscription-health-cell">
             <strong>{t("健康 {{healthy}} / 总数 {{total}}", { healthy: s.healthy_node_count, total: s.node_count })}</strong>
+            {allInSlowRecovery(s) ? <strong>{t("全部节点已转入低频复探，请核查订阅来源")}</strong> : null}
             {s.enabled ? <span>{t("健康率 {{rate}} · 独立健康出口 {{count}}", {
               rate: healthPercent(s.healthy_node_count, s.node_count), count: s.healthy_egress_count,
             })}</span> : null}

@@ -150,18 +150,11 @@ func (p *snapshotCacheTestProvider) callCount(method string) int {
 	return p.calls[method]
 }
 
-func (p *snapshotCacheTestProvider) TotalNodes() int {
-	p.called("total")
+func (p *snapshotCacheTestProvider) NodeCounts() NodeCounts {
+	p.called("nodes")
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.totalNodes
-}
-
-func (p *snapshotCacheTestProvider) HealthyNodes() int {
-	p.called("healthy")
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.healthyNodes
+	return NodeCounts{Total: p.totalNodes, Healthy: p.healthyNodes, SlowRecovery: 1}
 }
 
 func (p *snapshotCacheTestProvider) EgressIPCount() int {
@@ -228,7 +221,7 @@ func TestManagerRuntimeStatsCachesGlobalSnapshotsAndCopiesLatency(t *testing.T) 
 		t.Fatal("RuntimeStats returned nil")
 	}
 	for range 2 {
-		if stats.TotalNodes() != 10 || stats.HealthyNodes() != 8 || stats.EgressIPCount() != 6 || stats.UniqueHealthyEgressIPCount() != 5 {
+		if stats.NodeCounts() != (NodeCounts{Total: 10, Healthy: 8, SlowRecovery: 1}) || stats.EgressIPCount() != 6 || stats.UniqueHealthyEgressIPCount() != 5 {
 			t.Fatal("unexpected global node-pool snapshot")
 		}
 	}
@@ -244,7 +237,7 @@ func TestManagerRuntimeStatsCachesGlobalSnapshotsAndCopiesLatency(t *testing.T) 
 	if got := stats.LeaseCountsByPlatform(); got["p1"] != 2 || got["injected"] != 0 {
 		t.Fatalf("lease-count cache shares mutable map: %v", got)
 	}
-	for _, method := range []string{"total", "healthy", "egress", "healthy-egress", "latency:", "leases"} {
+	for _, method := range []string{"nodes", "egress", "healthy-egress", "latency:", "leases"} {
 		if got := source.callCount(method); got != 1 {
 			t.Errorf("%s calls: got %d, want 1", method, got)
 		}

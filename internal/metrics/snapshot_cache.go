@@ -141,8 +141,7 @@ type targetEgressCircuitStatsProvider interface {
 type cachedRuntimeStatsProvider struct {
 	source RuntimeStatsProvider
 
-	totalNodes       *snapshotCache[struct{}, int]
-	healthyNodes     *snapshotCache[struct{}, int]
+	nodes            *snapshotCache[struct{}, NodeCounts]
 	egressIPs        *snapshotCache[struct{}, int]
 	healthyEgressIPs *snapshotCache[struct{}, int]
 	leaseCounts      *snapshotCache[struct{}, map[string]int]
@@ -177,8 +176,7 @@ func newSnapshotCachedRuntimeStatsWithClock(source RuntimeStatsProvider, now fun
 	}
 	cached := &cachedRuntimeStatsProvider{
 		source:           source,
-		totalNodes:       newIntCache(),
-		healthyNodes:     newIntCache(),
+		nodes:            newSnapshotCache[struct{}, NodeCounts](runtimeSnapshotCacheTTL, runtimeSnapshotCacheEntries, nil, now),
 		egressIPs:        newIntCache(),
 		healthyEgressIPs: newIntCache(),
 		leaseCounts: newSnapshotCache[struct{}, map[string]int](runtimeSnapshotCacheTTL, runtimeSnapshotCacheEntries,
@@ -198,13 +196,8 @@ func newSnapshotCachedRuntimeStatsWithClock(source RuntimeStatsProvider, now fun
 	return cached
 }
 
-func (p *cachedRuntimeStatsProvider) TotalNodes() int {
-	value, _ := p.totalNodes.get(struct{}{}, func() (int, bool) { return p.source.TotalNodes(), true })
-	return value
-}
-
-func (p *cachedRuntimeStatsProvider) HealthyNodes() int {
-	value, _ := p.healthyNodes.get(struct{}{}, func() (int, bool) { return p.source.HealthyNodes(), true })
+func (p *cachedRuntimeStatsProvider) NodeCounts() NodeCounts {
+	value, _ := p.nodes.get(struct{}{}, func() (NodeCounts, bool) { return p.source.NodeCounts(), true })
 	return value
 }
 

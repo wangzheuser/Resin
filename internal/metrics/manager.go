@@ -12,14 +12,18 @@ import (
 	"github.com/Resinat/Resin/internal/proxy"
 )
 
+// NodeCounts groups disjoint health categories from one pass over unique nodes.
+type NodeCounts struct {
+	Total, Healthy, SlowRecovery int
+}
+
 // RuntimeStatsProvider supplies node-pool/platform/lease/latency stats from
 // the in-memory topology runtime.
 //
-// HealthyNodes and UniqueHealthyEgressIPCount use the product-level
+// NodeCounts.Healthy and UniqueHealthyEgressIPCount use the product-level
 // "healthy-and-enabled" semantics, not the raw node-entry local health check.
 type RuntimeStatsProvider interface {
-	TotalNodes() int
-	HealthyNodes() int
+	NodeCounts() NodeCounts
 	EgressIPCount() int
 	UniqueHealthyEgressIPCount() int
 	LeaseCountsByPlatform() map[string]int

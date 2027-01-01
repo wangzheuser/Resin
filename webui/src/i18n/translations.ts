@@ -82,6 +82,7 @@ const EXACT_ZH_TO_EN: Record<string, string> = {
   "尚未探测": "Not probed yet",
   "健康率 {{rate}} · 独立健康出口 {{count}}": "Healthy {{rate}} · Distinct healthy exits {{count}}",
   "仅统计本次启动后当前节点的熔断复探，共享节点计入各自订阅": "Recovery probes on current nodes since startup. Shared nodes count in each subscription.",
+  "全部节点已转入低频复探，请核查订阅来源": "All nodes are on slow retries. Check the subscription source.",
   "复探恢复 {{ok}}/{{total}}（{{rate}}）· 低频复探 {{slow}}": "Recovered {{ok}}/{{total}} ({{rate}}) · Slow probes {{slow}}",
   "超过 24 小时未测：{{count}}": "Not probed in 24 hours: {{count}}",
   "订阅更新状态": "Subscription update",

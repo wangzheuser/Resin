@@ -182,8 +182,8 @@ func (m *Manager) QueryHistoryNodePool(fromUnix, toUnix int64) ([]NodePoolBucket
 
 	currentBucketStart := w.start
 	if m.runtimeStats != nil && bucketInRangeUnix(currentBucketStart, fromUnix, toUnix) {
-		totalNodes := m.runtimeStats.TotalNodes()
-		healthyNodes := m.runtimeStats.HealthyNodes()
+		nodes := m.runtimeStats.NodeCounts()
+		totalNodes, healthyNodes := nodes.Total, nodes.Healthy
 		egressIPCount := m.runtimeStats.EgressIPCount()
 		merged := false
 		for i := range rows {

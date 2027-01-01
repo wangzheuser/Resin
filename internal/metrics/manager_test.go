@@ -14,9 +14,8 @@ type managerTestRuntimeStats struct {
 	counts map[string]int
 }
 
-func (managerTestRuntimeStats) TotalNodes() int    { return 9 }
-func (managerTestRuntimeStats) HealthyNodes() int  { return 7 }
-func (managerTestRuntimeStats) EgressIPCount() int { return 3 }
+func (managerTestRuntimeStats) NodeCounts() NodeCounts { return NodeCounts{Total: 9, Healthy: 7} }
+func (managerTestRuntimeStats) EgressIPCount() int     { return 3 }
 func (managerTestRuntimeStats) UniqueHealthyEgressIPCount() int {
 	return 2
 }

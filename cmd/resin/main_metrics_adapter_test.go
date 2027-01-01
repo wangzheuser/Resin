@@ -56,7 +56,7 @@ func TestNodePoolStatsAdapter_HealthyNodesRequiresOutbound(t *testing.T) {
 	disabled.SetEgressIP(netip.MustParseAddr("203.0.113.12"))
 	pool.LoadNodeFromBootstrap(disabled)
 
-	if got, want := adapter.HealthyNodes(), 1; got != want {
+	if got, want := adapter.NodeCounts().Healthy, 1; got != want {
 		t.Fatalf("healthy_nodes: got %d, want %d", got, want)
 	}
 	if got, want := adapter.UniqueHealthyEgressIPCount(), 1; got != want {
@@ -127,5 +127,49 @@ func TestByIPRoutableStatsRejectStaleCachedView(t *testing.T) {
 	entry.RecordEgressVerification(entry.GetEgressIP(), time.Now().Add(-platform.EgressVerificationTTL), true)
 	if count, _ := adapter.RoutableNodeCount(plat.ID); count != 0 {
 		t.Fatal("expired cached ByIP view counted as eligible")
+	}
+}
+
+func TestNodeCountsSlowRecovery(t *testing.T) {
+	mgr, pool := newBootstrapTestRuntime(config.NewDefaultRuntimeConfig())
+	adapter := &runtimeStatsAdapter{pool: pool}
+	enabled := subscription.NewSubscription("a", "a", "", true, false)
+	disabled := subscription.NewSubscription("b", "b", "", false, false)
+	mgr.Register(enabled)
+	mgr.Register(disabled)
+	now := time.Now()
+	var shared *node.NodeEntry
+	for _, kind := range []string{"shared", "disabled", "building", "recent", "previously_successful"} {
+		hash := node.HashFromRawOptions([]byte(kind))
+		entry := node.NewNodeEntry(hash, nil, now, 0)
+		entry.AddSubscriptionID(disabled.ID)
+		disabled.ManagedNodes().StoreNode(hash, subscription.ManagedNode{})
+		if kind != "disabled" {
+			entry.AddSubscriptionID(enabled.ID)
+			enabled.ManagedNodes().StoreNode(hash, subscription.ManagedNode{})
+		}
+		if kind != "building" {
+			ob := testutil.NewNoopOutbound()
+			entry.Outbound.Store(&ob)
+		}
+		entry.CircuitOpenSince.Store(now.Add(-24 * time.Hour).UnixNano())
+		entry.LastEgressUpdateAttempt.Store(now.UnixNano())
+		switch kind {
+		case "shared":
+			shared = entry
+		case "recent":
+			entry.LastEgressUpdateAttempt.Add(-1)
+		case "previously_successful":
+			entry.LastEgressUpdate.Store(now.Add(-48 * time.Hour).UnixNano())
+		}
+		pool.LoadNodeFromBootstrap(entry)
+	}
+	if counts := adapter.NodeCounts(); counts.Total != 5 || counts.Healthy != 0 || counts.SlowRecovery != 1 {
+		t.Fatalf("before recovery: %+v", counts)
+	}
+	shared.LastEgressUpdate.Store(now.UnixNano())
+	shared.CircuitOpenSince.Store(0)
+	if counts := adapter.NodeCounts(); counts.Total != 5 || counts.Healthy != 1 || counts.SlowRecovery != 0 {
+		t.Fatalf("after recovery: %+v", counts)
 	}
 }

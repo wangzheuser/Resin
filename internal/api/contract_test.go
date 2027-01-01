@@ -184,8 +184,9 @@ type contractRuntimeStats struct {
 	platformID string
 }
 
-func (contractRuntimeStats) TotalNodes() int    { return 20 }
-func (contractRuntimeStats) HealthyNodes() int  { return 15 }
+func (contractRuntimeStats) NodeCounts() metrics.NodeCounts {
+	return metrics.NodeCounts{Total: 20, Healthy: 15}
+}
 func (contractRuntimeStats) EgressIPCount() int { return 6 }
 func (contractRuntimeStats) UniqueHealthyEgressIPCount() int {
 	return 4

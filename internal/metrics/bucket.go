@@ -162,7 +162,8 @@ func (m *Manager) seal(w *metricWindow, force bool) {
 		task.PlatformLatency[id] = s.LatencyBuckets
 	}
 	if m.runtimeStats != nil {
-		task.NodePool = &nodePoolSnapshot{m.runtimeStats.TotalNodes(), m.runtimeStats.HealthyNodes(), m.runtimeStats.EgressIPCount()}
+		nodes := m.runtimeStats.NodeCounts()
+		task.NodePool = &nodePoolSnapshot{nodes.Total, nodes.Healthy, m.runtimeStats.EgressIPCount()}
 	}
 	m.enqueuePersistTask(task)
 }

@@ -481,10 +481,12 @@ func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
 			WriteError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "node pool stats not available")
 			return
 		}
+		nodes := stats.NodeCounts()
 		response := map[string]any{
 			"generated_at":            formatTimestamp(time.Now()),
-			"total_nodes":             stats.TotalNodes(),
-			"healthy_nodes":           stats.HealthyNodes(),
+			"total_nodes":             nodes.Total,
+			"healthy_nodes":           nodes.Healthy,
+			"slow_recovery_nodes":     nodes.SlowRecovery,
 			"egress_ip_count":         stats.EgressIPCount(),
 			"healthy_egress_ip_count": stats.UniqueHealthyEgressIPCount(),
 		}

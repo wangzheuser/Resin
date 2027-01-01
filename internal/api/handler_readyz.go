@@ -48,8 +48,8 @@ func HandleReadyz(manager *metrics.Manager, runtimeCfg *atomic.Pointer[config.Ru
 		}
 		platformID := strings.TrimSpace(r.URL.Query().Get("platform_id"))
 		scope := "global"
-		totalNodes := stats.TotalNodes()
-		healthyNodes := stats.HealthyNodes()
+		nodes := stats.NodeCounts()
+		totalNodes, healthyNodes := nodes.Total, nodes.Healthy
 		egressIPs := stats.EgressIPCount()
 		healthyEgressIPs := stats.UniqueHealthyEgressIPCount()
 		if platformID != "" {
@@ -100,7 +100,7 @@ func HandleReadyz(manager *metrics.Manager, runtimeCfg *atomic.Pointer[config.Ru
 			status = http.StatusServiceUnavailable
 			state = "not_ready"
 		}
-		WriteJSON(w, status, map[string]any{
+		response := map[string]any{
 			"status":                  state,
 			"scope":                   scope,
 			"platform_id":             platformID,
@@ -115,6 +115,16 @@ func HandleReadyz(manager *metrics.Manager, runtimeCfg *atomic.Pointer[config.Ru
 				"healthy_node_ratio":      minHealthyNodeRatio,
 				"healthy_egress_ip_ratio": minHealthyEgressRatio,
 			},
-		})
+		}
+		if platformID == "" {
+			// Low-frequency retries remain in the readiness denominator.
+			remaining := nodes.Total - nodes.SlowRecovery
+			response["slow_recovery_nodes"] = nodes.SlowRecovery
+			response["nodes_excluding_slow_recovery"] = remaining
+			if remaining > 0 {
+				response["healthy_node_ratio_excluding_slow_recovery"] = float64(nodes.Healthy) / float64(remaining)
+			}
+		}
+		WriteJSON(w, status, response)
 	}
 }

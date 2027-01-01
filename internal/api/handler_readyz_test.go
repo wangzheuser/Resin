@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,13 +13,14 @@ import (
 )
 
 type readyStats struct {
-	total, healthy, egress, healthyEgress int
-	platformNodes                         map[string]int
-	platformEgress                        map[string]int
+	total, healthy, egress, healthyEgress, slow int
+	platformNodes                               map[string]int
+	platformEgress                              map[string]int
 }
 
-func (s readyStats) TotalNodes() int                       { return s.total }
-func (s readyStats) HealthyNodes() int                     { return s.healthy }
+func (s readyStats) NodeCounts() metrics.NodeCounts {
+	return metrics.NodeCounts{Total: s.total, Healthy: s.healthy, SlowRecovery: s.slow}
+}
 func (s readyStats) EgressIPCount() int                    { return s.egress }
 func (s readyStats) UniqueHealthyEgressIPCount() int       { return s.healthyEgress }
 func (s readyStats) LeaseCountsByPlatform() map[string]int { return nil }
@@ -108,5 +110,30 @@ func TestReadyz_UnknownPlatformIsNotReady(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz?platform_id=missing", nil))
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `platform_not_found`) {
 		t.Fatalf("unknown platform response: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestReadyzSlowRecoveryIsDiagnosticOnly(t *testing.T) {
+	for _, tc := range []struct {
+		total, healthy, slow int
+		ratio                any
+	}{
+		{100, 4, 90, 0.4}, {10, 0, 10, nil}, {0, 0, 0, nil},
+	} {
+		h := HandleReadyz(newReadyManager(readyStats{total: tc.total, healthy: tc.healthy, slow: tc.slow, egress: 1, healthyEgress: 1, platformNodes: map[string]int{"p": 1}, platformEgress: map[string]int{"p": 1}}), nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusServiceUnavailable || body["total_nodes"] != float64(tc.total) || body["slow_recovery_nodes"] != float64(tc.slow) || body["nodes_excluding_slow_recovery"] != float64(tc.total-tc.slow) || body["healthy_node_ratio_excluding_slow_recovery"] != tc.ratio {
+			t.Fatalf("unexpected global response %d %v", rec.Code, body)
+		}
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz?platform_id=p", nil))
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "slow_recovery") {
+			t.Fatalf("platform response %d %s", rec.Code, rec.Body.String())
+		}
 	}
 }

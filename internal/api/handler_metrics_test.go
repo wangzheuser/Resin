@@ -26,8 +26,9 @@ type testPlatformStats struct {
 	failoverFailures     uint64
 }
 
-func (s testPlatformStats) TotalNodes() int    { return s.totalNodes }
-func (s testPlatformStats) HealthyNodes() int  { return s.healthyNodes }
+func (s testPlatformStats) NodeCounts() metrics.NodeCounts {
+	return metrics.NodeCounts{Total: s.totalNodes, Healthy: s.healthyNodes}
+}
 func (s testPlatformStats) EgressIPCount() int { return s.egressIPCount }
 func (s testPlatformStats) UniqueHealthyEgressIPCount() int {
 	return s.healthyEgressIPCount
