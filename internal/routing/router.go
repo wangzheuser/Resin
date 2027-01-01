@@ -250,6 +250,20 @@ func (r *Router) ensurePlatformState(platformID string) *PlatformRoutingState {
 }
 
 func (r *Router) allocate(plat *platform.Platform, state *PlatformRoutingState, target string, opts routeOptions, sticky bool) (RouteResult, error) {
+	// Prefer a verified pair before a retry can pin a working but unverified path.
+	if view := plat.VerifiedView(); sticky && view != nil {
+		eligible := func(e *node.NodeEntry) bool {
+			ip := e.GetEgressIP()
+			return platform.VerifiedEgress(e, ip, time.Now()) && plat.View().Contains(e.Hash) &&
+				!r.targetEgress.deferredNode(plat.ID, e.Hash, ip, target) && r.randomEligible(plat, e, target, opts, true)
+		}
+		if h, e := r.idlePair(view, state.IPLoadStats, eligible); e != nil {
+			route := RouteResult{NodeHash: h, EgressIP: e.GetEgressIP(), LeaseCreated: true, entry: e, outbound: e.Outbound.Load()}
+			if eligible(e) && e.GetEgressIP() == route.EgressIP && e.Outbound.Load() == route.outbound {
+				return route, nil
+			}
+		}
+	}
 	// Retry within the same policy, keeping verification and hard exclusions intact.
 	if len(opts.excluded) > 0 && r.targetEgress.hasSuccess(plat.ID, target) {
 		opts.skip = func(h node.Hash, ip netip.Addr) bool {
@@ -614,6 +628,16 @@ func (r *Router) emitLeaseEvent(event LeaseEvent) {
 	}
 }
 
+func (r *Router) randomEligible(plat *platform.Platform, entry *node.NodeEntry, targetDomain string, opts routeOptions, sticky bool) bool {
+	// RecordHealth can open a circuit before the platform view is refreshed.
+	if !entry.IsHealthy() || (sticky && entry.EgressDrifted()) {
+		return false
+	}
+	ip := entry.GetEgressIP()
+	_, excluded := opts.excluded[ip]
+	return !excluded && (opts.skip == nil || !opts.skip(entry.Hash, ip)) && plat.AllowsEgress(entry, ip) && !r.targetEgress.isOpenDomain(plat.ID, ip, targetDomain)
+}
+
 func (r *Router) selectLiveRandomRoute(
 	plat *platform.Platform,
 	stats *IPLoadStats,
@@ -622,18 +646,13 @@ func (r *Router) selectLiveRandomRoute(
 	sticky bool,
 ) (node.Hash, *node.NodeEntry, error) {
 	var lastMissing node.Hash
-	eligible := func(entry *node.NodeEntry) bool {
-		// RecordHealth can open a circuit before the platform view is refreshed.
-		if !entry.IsHealthy() || (sticky && entry.EgressDrifted()) {
-			return false
-		}
-		ip := entry.GetEgressIP()
-		_, excluded := opts.excluded[ip]
-		return !excluded && (opts.skip == nil || !opts.skip(entry.Hash, ip)) && plat.AllowsEgress(entry, ip) && !r.targetEgress.isOpenDomain(plat.ID, ip, targetDomain)
-	}
+	eligible := func(e *node.NodeEntry) bool { return r.randomEligible(plat, e, targetDomain, opts, sticky) }
 	if len(opts.excluded) == 0 && plat.AllocationPolicy == platform.AllocationPolicyPreferIdleIP &&
 		r.targetEgress.hasSuccess(plat.ID, targetDomain) {
-		if h, entry := r.recentIdlePair(plat, stats, targetDomain, eligible); entry != nil && eligible(entry) {
+		recent := func(e *node.NodeEntry) bool {
+			return r.targetEgress.recentSuccess(plat.ID, targetDomain, e.GetEgressIP(), e.Hash) && eligible(e)
+		}
+		if h, entry := r.idlePair(plat.View(), stats, recent); entry != nil && eligible(entry) {
 			return h, entry, nil
 		}
 	}

@@ -207,35 +207,45 @@ func (b *SingboxBuilder) Build(rawOptions json.RawMessage, relayPlatformIDs ...s
 		})
 	}
 
-	// 2. Create the outbound instance via the registry.
-	ob, err := b.registry.CreateOutbound(
-		buildCtx,
-		nil, // router — not needed for simple dialing
-		logger,
-		outboundConfig.Tag,
-		outboundConfig.Type,
-		outboundConfig.Options,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create outbound [%s]: %w", outboundConfig.Type, err)
-	}
-
-	// 3. Run lifecycle start stages. On failure, close and return error.
-	for _, stage := range adapter.ListStartStages {
-		if startErr := adapter.LegacyStart(ob, stage); startErr != nil {
-			err = fmt.Errorf("outbound start %s [%s]: %w", stage, outboundConfig.Type, startErr)
-			break
+	create := func(buildCtx context.Context) (adapter.Outbound, error) {
+		// 2. Create the outbound instance via the registry.
+		ob, err := b.registry.CreateOutbound(
+			buildCtx,
+			nil, // router — not needed for simple dialing
+			logger,
+			outboundConfig.Tag,
+			outboundConfig.Type,
+			outboundConfig.Options,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("create outbound [%s]: %w", outboundConfig.Type, err)
 		}
+
+		// 3. Run lifecycle start stages. On failure, close and return error.
+		for _, stage := range adapter.ListStartStages {
+			if startErr := adapter.LegacyStart(ob, stage); startErr != nil {
+				err = fmt.Errorf("outbound start %s [%s]: %w", stage, outboundConfig.Type, startErr)
+				break
+			}
+		}
+		if wgStartup != nil {
+			// Bring the device up before returning an outbound that can be dialed.
+			wgStartup.DeviceWake()
+		}
+		if err != nil {
+			_ = common.Close(ob)
+			return nil, err
+		}
+
+		return ob, nil
 	}
-	if wgStartup != nil {
-		// Bring the device up before returning an outbound that can be dialed.
-		wgStartup.DeviceWake()
+	if usesGRPC(outboundConfig.Options) {
+		return newGRPCOutbound(buildCtx, create)
 	}
+	ob, err := create(buildCtx)
 	if err != nil {
-		_ = common.Close(ob)
 		return nil, err
 	}
-
 	if cleanup {
 		return &cleanupOutbound{Outbound: ob, dependencies: dependencies}, nil
 	}

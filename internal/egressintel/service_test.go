@@ -542,7 +542,10 @@ func TestDefaultSamplesKeepRequiredBudgetAndPrioritizeUsedNodes(t *testing.T) {
 	s.scan(context.Background(), pool, func(_ context.Context, e *node.NodeEntry, round int) (netip.Addr, error) {
 		if round == 1 {
 			if e.GetEgressRegion() == "us" {
-				required.Add(1)
+				// With two workers the fourth start implies at least two completed checks.
+				if required.Add(1) == 4 && def.VerifiedView() == nil {
+					t.Error("verified pair unavailable while slower checks are still running")
+				}
 			} else {
 				sampled.Add(1)
 			}
@@ -556,6 +559,9 @@ func TestDefaultSamplesKeepRequiredBudgetAndPrioritizeUsedNodes(t *testing.T) {
 			resampled.Add(1)
 		}
 	})
+	if v := def.VerifiedView(); v == nil || v.Size() != verificationBatch+defaultBatch-1 || v.Contains(used.Hash) {
+		t.Fatal("default preference should include stable checks from both budgets only")
+	}
 	if required.Load() != verificationBatch || sampled.Load() != defaultBatch || !used.EgressDrifted() || resampled.Load() != 1 || strict.View().Contains(used.Hash) {
 		t.Fatalf("required=%d sampled=%d resampled=%d drifted=%v", required.Load(), sampled.Load(), resampled.Load(), used.EgressDrifted())
 	}

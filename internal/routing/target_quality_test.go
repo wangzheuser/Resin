@@ -238,6 +238,74 @@ func TestTargetQualityConcurrentBound(t *testing.T) {
 	}
 }
 
+func TestDefaultLeasePrefersSparseVerifiedExits(t *testing.T) {
+	pool := newRouterTestPool()
+	p := newTestPlatform(platform.DefaultPlatformID, platform.DefaultPlatformName)
+	p.AllocationPolicy = platform.AllocationPolicyPreferIdleIP
+	pool.addPlatform(p)
+	var entries []*node.NodeEntry
+	for i := 1; i <= 128; i++ {
+		h, e := newRoutableEntry(t, fmt.Sprintf(`{"n":%d}`, i), fmt.Sprintf("192.0.2.%d", i))
+		if i <= 3 {
+			e.RecordEgressVerification(e.GetEgressIP(), time.Now(), true)
+		}
+		pool.addEntry(h, e)
+		entries = append(entries, e)
+	}
+	pool.rebuildPlatformView(p)
+	p.RefreshVerifiedView(entries)
+	r := newTestRouter(pool, nil)
+	const target = "example.org"
+	a, b, c := entries[0].GetEgressIP(), entries[1].GetEgressIP(), entries[2].GetEgressIP()
+	measure := func(prefix string, excluded map[netip.Addr]struct{}) map[netip.Addr]int {
+		hits := map[netip.Addr]int{}
+		for i := range 512 {
+			route, err := r.RouteRequestExcluding("", fmt.Sprintf("%s%d", prefix, i), target, excluded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, bad := excluded[route.EgressIP]; bad {
+				t.Fatal("retry ignored excluded exit")
+			}
+			hits[route.EgressIP]++
+		}
+		return hits
+	}
+	anonymous := 0
+	for range 256 {
+		route, err := r.RouteRequest("", "", target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if route.EgressIP == a || route.EgressIP == b || route.EgressIP == c {
+			anonymous++
+		}
+	}
+	if anonymous > 60 {
+		t.Fatalf("anonymous traffic concentrated on verified pool: %d", anonymous)
+	}
+	hits := measure("first", nil)
+	if hits[a] < 100 || hits[b] < 100 || hits[c] < 100 || hits[a]+hits[b]+hits[c] == 512 {
+		t.Fatalf("missing preference, balance or exploration: %d/%d/%d", hits[a], hits[b], hits[c])
+	}
+	r.RecordTargetEgressSuccess(RouteResult{PlatformID: p.ID, EgressIP: entries[3].GetEgressIP()}, target)
+	hits = measure("retry", map[netip.Addr]struct{}{a: {}})
+	if hits[b] < 180 || hits[c] < 180 {
+		t.Fatalf("pending success displaced verified retries: %d/%d", hits[b], hits[c])
+	}
+	entries[0].RecordEgressVerification(a, time.Now().Add(-platform.EgressVerificationTTL), true)
+	r.RecordTargetEgressFailure(RouteResult{PlatformID: p.ID, EgressIP: b}, target, "timeout")
+	hits = measure("stale", nil)
+	if hits[b] != 0 || hits[a]+hits[c] > 80 {
+		t.Fatalf("expired, deferred or sole exit pinned: %d/%d/%d", hits[a], hits[b], hits[c])
+	}
+	p.AllocationPolicy = platform.AllocationPolicyBalanced
+	p.RefreshVerifiedView(entries)
+	if p.VerifiedView() != nil {
+		t.Fatal("another allocation policy inherited the idle preference")
+	}
+}
+
 func TestIdleFirstDialPrefersMultipleRecentExits(t *testing.T) {
 	r, _, p := allocationFixture(t, platform.AllocationPolicyPreferIdleIP, 1, 1, 1, 1)
 	const target = "api.example.org:443"

@@ -130,7 +130,7 @@ func randomRouteFiltered(
 	return h2, nil
 }
 
-// Rank only the sampled pair so a small verified pool does not absorb all traffic.
+// Ordinary exploration ranks only its sampled pair.
 func egressRank(entry *node.NodeEntry, now time.Time) int {
 	if entry == nil {
 		return -1
@@ -146,13 +146,12 @@ func egressRank(entry *node.NodeEntry, now time.Time) int {
 
 // Require two different proven exits so one success cannot pin new leases.
 // Keep 1/8 of ordinary picks to discover new exits, and never scan the view here.
-func (r *Router) recentIdlePair(plat *platform.Platform, stats *IPLoadStats, domain string, eligible func(*node.NodeEntry) bool) (node.Hash, *node.NodeEntry) {
+func (r *Router) idlePair(view platform.ReadOnlyView, stats *IPLoadStats, eligible func(*node.NodeEntry) bool) (node.Hash, *node.NodeEntry) {
 	rng := randomRouteRNGPool.Get().(*rand.Rand)
 	defer randomRouteRNGPool.Put(rng)
 	if rng.IntN(8) == 0 {
 		return node.Zero, nil
 	}
-	view := plat.View()
 	var first *node.NodeEntry
 	for range 64 {
 		h, ok := view.RandomPick(rng)
@@ -164,14 +163,14 @@ func (r *Router) recentIdlePair(plat *platform.Platform, stats *IPLoadStats, dom
 			continue
 		}
 		ip := e.GetEgressIP()
-		if !r.targetEgress.recentSuccess(plat.ID, domain, ip, h) || !eligible(e) {
+		if !eligible(e) {
 			continue
 		}
 		if first == nil {
 			first = e
 			continue
 		}
-		if prev := first.GetEgressIP(); prev != ip {
+		if prev := first.GetEgressIP(); prev != ip && eligible(first) {
 			now := time.Now()
 			a, b := egressRank(first, now), egressRank(e, now)
 			if a > b || (a == b && stats.Get(prev) < stats.Get(ip)) {

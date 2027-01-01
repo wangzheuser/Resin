@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
@@ -47,8 +48,9 @@ type Platform struct {
 
 	// Routable view & its lock.
 	// viewMu serializes both FullRebuild and NotifyDirty.
-	view   atomic.Pointer[RoutableView]
-	viewMu sync.Mutex
+	view     atomic.Pointer[RoutableView]
+	verified atomic.Pointer[RoutableView]
+	viewMu   sync.Mutex
 }
 
 // NewPlatform creates a Platform with an empty routable view.
@@ -67,6 +69,40 @@ func NewPlatform(id, name string, regexFilters []*regexp.Regexp, regionFilters [
 // External callers cannot Add/Remove/Clear — only FullRebuild and NotifyDirty can mutate.
 func (p *Platform) View() ReadOnlyView {
 	return p.view.Load()
+}
+
+// RefreshVerifiedView indexes only live checks. Routing rechecks membership and identity.
+func (p *Platform) RefreshVerifiedView(entries []*node.NodeEntry) {
+	if p.ID != DefaultPlatformID || p.AllocationPolicy != AllocationPolicyPreferIdleIP || p.EgressFilter.Active() {
+		p.verified.Store(nil)
+		return
+	}
+	view, verified, now := p.View(), NewRoutableView(), time.Now()
+	for _, e := range entries {
+		if VerifiedEgress(e, e.GetEgressIP(), now) && view.Contains(e.Hash) {
+			verified.Add(e.Hash)
+		}
+	}
+	p.verified.Store(verified)
+}
+
+// UpdateVerifiedEntry publishes each check without waiting for slower peers.
+func (p *Platform) UpdateVerifiedEntry(e *node.NodeEntry) {
+	if v := p.verified.Load(); v != nil {
+		if VerifiedEgress(e, e.GetEgressIP(), time.Now()) && p.View().Contains(e.Hash) {
+			v.Add(e.Hash)
+		} else {
+			v.Remove(e.Hash)
+		}
+	}
+}
+
+// VerifiedView returns nil when the index cannot supply a pair.
+func (p *Platform) VerifiedView() ReadOnlyView {
+	if v := p.verified.Load(); v != nil && v.Size() >= 2 {
+		return v
+	}
+	return nil
 }
 
 // FullRebuild clears the routable view and re-evaluates all nodes from the pool.

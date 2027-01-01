@@ -306,6 +306,9 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 						if !applied {
 							stable, result = false, "source_changed"
 						} else {
+							if defaultPlatform != nil {
+								defaultPlatform.UpdateVerifiedEntry(item.entry)
+							}
 							// Consume only the activity we sampled, keeping newer transfers queued.
 							if item.lastUse != 0 {
 								item.entry.LastRouteSuccess.CompareAndSwap(item.lastUse, 0)
@@ -338,6 +341,9 @@ func (s *Service) scan(ctx context.Context, pool *topology.GlobalNodePool, obser
 			}
 			s.saveVerificationHints(s.Public.dir, time.Now())
 		}
+	}
+	if defaultPlatform != nil {
+		defaultPlatform.RefreshVerifiedView(nodes)
 	}
 	run(ctx, candidates, "required")
 	for _, plat := range verificationPlatforms {
